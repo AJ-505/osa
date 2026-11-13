@@ -259,7 +259,7 @@ export function parseHandoffRecord(raw: unknown, options: ParseHandoffRecordOpti
   }
 
   const schema = options.draft === true ? HandoffRecordDraft : HandoffRecord;
-  const result = schema.safeParse(options.draft === true ? withoutUnusableHashClaims(raw) : raw);
+  const result = schema.safeParse(options.draft === true ? withClampedOversizeText(withoutUnusableHashClaims(raw)) : raw);
   if (!result.success) {
     throw new RelaySchemaError(z.prettifyError(result.error));
   }
@@ -281,6 +281,36 @@ export function withoutUnusableHashClaims(raw: object): object {
       ? list.map((e) => (typeof e === "object" && e !== null && typeof (e as Record<string, unknown>)["path"] === "string" && !/^[0-9a-f]{64}$/.test(String((e as Record<string, unknown>)["sha256"])) ? { ...(e as object), sha256: ZERO_SHA256 } : e))
       : list;
   return { ...rec, artifacts_read: fix(rec["artifacts_read"]), artifacts_written: fix(rec["artifacts_written"]) };
+}
+
+/**
+ * The longest `work_done` a DRAFT may keep. The persisted schema allows 4000; the reconciler can append a short OSA note to `work_done`
+ * (src/dispatch/record.ts), so a draft is clamped below the limit to leave room for it.
+ */
+export const DRAFT_WORK_DONE_MAX = 3800;
+const DRAFT_LIST_ITEM_MAX = 500;
+
+function clampWithMarker(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const marker = ` [OSA: truncated, the agent wrote ${text.length} characters]`;
+  return `${text.slice(0, Math.max(0, max - marker.length))}${marker}`;
+}
+
+/**
+ * A DRAFT that is merely too long must not fail the turn: the text is the agent's own narrative, not a structural fault. An over-long
+ * `work_done` or list item is cut to the limit with a visible marker saying how long it was. Found by a live build that finished Phase 1,
+ * committed its work, and was then stopped as D1_RUN_ERRORED because `work_done` was over 4000 characters. Only strings that are too long
+ * are touched: a missing, empty or non-string value is still left for the schema to reject. A persisted record is never repaired this way. Pure.
+ */
+export function withClampedOversizeText(raw: object): object {
+  const rec = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...rec };
+  if (typeof rec["work_done"] === "string") out["work_done"] = clampWithMarker(rec["work_done"], DRAFT_WORK_DONE_MAX);
+  for (const key of ["next_steps", "open_questions"] as const) {
+    const list = rec[key];
+    if (Array.isArray(list)) out[key] = list.map((e) => (typeof e === "string" ? clampWithMarker(e, DRAFT_LIST_ITEM_MAX) : e));
+  }
+  return out;
 }
 
 function orderedFileRef(f: FileRef): FileRef {

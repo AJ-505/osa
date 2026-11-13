@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { IsolationLeakError, RelaySchemaError } from "./errors.ts";
 import {
   assertNoTranscriptFields,
+  DRAFT_WORK_DONE_MAX,
   FORBIDDEN_RELAY_KEY_PATTERN,
   parseHandoffRecord,
   readHandoffRecord,
@@ -126,6 +127,30 @@ test('R3 is deferred, and ONLY R3, when parsing an agent draft with { draft: tru
   assert.throws(() => parseHandoffRecord(validRecord({ status: "halted", halt: null }), { draft: true }), RelaySchemaError);
   // As is every ordinary shape rule.
   assert.throws(() => parseHandoffRecord(validRecord({ work_done: "" }), { draft: true }), RelaySchemaError);
+});
+
+test("an over-long draft work_done is cut with a visible marker, not rejected; a persisted record is still strict", () => {
+  // A real build finished Phase 1, committed, and was stopped as D1_RUN_ERRORED because work_done was over 4000 characters.
+  const long = "x".repeat(6000);
+  const parsed = parseHandoffRecord(validRecord({ work_done: long }), { draft: true });
+  assert.ok(parsed.work_done.length <= DRAFT_WORK_DONE_MAX, "clamped below the persisted limit, leaving room for the reconciler's note");
+  assert.match(parsed.work_done, /\[OSA: truncated, the agent wrote 6000 characters\]$/);
+  assert.ok(parsed.work_done.startsWith("xxxx"), "the start of the agent's own text is kept");
+
+  // Exactly at the draft limit is untouched.
+  const atLimit = "y".repeat(DRAFT_WORK_DONE_MAX);
+  assert.equal(parseHandoffRecord(validRecord({ work_done: atLimit }), { draft: true }).work_done, atLimit);
+
+  // Over-long list items are cut the same way.
+  const items = parseHandoffRecord(validRecord({ next_steps: ["n".repeat(900)], open_questions: ["short", "q".repeat(501)] }), { draft: true });
+  assert.ok(items.next_steps[0]!.length <= 500 && items.next_steps[0]!.endsWith("characters]"));
+  assert.equal(items.open_questions[0], "short");
+  assert.ok(items.open_questions[1]!.length <= 500);
+
+  // Only a too-long string is repaired. Structural faults still fail, and so does an over-long PERSISTED record.
+  assert.throws(() => parseHandoffRecord(validRecord({ work_done: "" }), { draft: true }), RelaySchemaError);
+  assert.throws(() => parseHandoffRecord(validRecord({ work_done: 42 as unknown as string }), { draft: true }), RelaySchemaError);
+  assert.throws(() => parseHandoffRecord(validRecord({ work_done: "z".repeat(4001) })), RelaySchemaError);
 });
 
 test("parseHandoffRecord defaults to the full R3-inclusive schema when no options are passed", () => {
