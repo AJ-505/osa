@@ -106,6 +106,12 @@ export interface DriveResult {
    * Implements PHASE_10_SPEC.md §4.7.
    */
   readonly warnings: readonly string[];
+  /**
+   * The phase the drive paused cleanly after (`DriveConfig.stop_after_phase`), or `null` when it did
+   * not pause. A pause is a terminal, resumable outcome (`finalStateId === "D6_PAUSED_AFTER_PHASE"`),
+   * distinct from a completion, a halt, or an error. Implements PHASE_5_SPEC.md Part A.
+   */
+  readonly pausedAfterPhase: number | null;
 }
 
 /** Input to {@link buildLogEntry}: everything needed to construct one {@link DriverLogEntry}. */
@@ -236,6 +242,7 @@ export async function runDrive(config: DriveConfig, deps?: DriveDispatchDeps): P
       phases: [entry],
       problems: [startCoherenceProblem],
       warnings: [],
+      pausedAfterPhase: null,
     };
   }
 
@@ -284,6 +291,7 @@ export async function runDrive(config: DriveConfig, deps?: DriveDispatchDeps): P
         phases: entries,
         problems: decision.kind === "halt" ? [decision.reason] : [],
         warnings: [...warnings],
+        pausedAfterPhase: null,
       };
     }
 
@@ -309,6 +317,46 @@ export async function runDrive(config: DriveConfig, deps?: DriveDispatchDeps): P
       pendingRunProblems = dispatchResult.problems;
       pendingNextSpecCandidatePath = "";
       continue;
+    }
+
+    // PHASE_5_SPEC.md Part A -- the clean pause gate. A `runDrive`-local early return mirroring the
+    // start-coherence return at the top of the function: after a non-final phase has fully finished
+    // (its `afterPhase`/step-14 hook has run and committed `step14_done`), and the operator asked to
+    // stop after this phase (or any earlier one), park the run as `D6_PAUSED_AFTER_PHASE` instead of
+    // dispatching the next phase. A final phase is a completion, not a pause; a failed phase (handled
+    // above) still falls through to its `run_errored` classification -- a pause never masks a failure.
+    if (
+      config.stop_after_phase !== undefined &&
+      phase >= config.stop_after_phase &&
+      phase < config.target_total_phases
+    ) {
+      const pauseDecision: DriverDecision = {
+        stateId: "D6_PAUSED_AFTER_PHASE",
+        kind: "stop",
+        reason: `Phase ${String(phase)} completed (review and notes included); pausing after phase ${String(phase)} as requested (stop_after_phase=${String(config.stop_after_phase)}) instead of dispatching phase ${String(phase + 1)}.`,
+        nextPhase: null,
+        nextSpecPath: null,
+        exitCode: ExitCode.OK,
+      };
+      const pauseEntry = buildLogEntry({
+        config,
+        phase,
+        stateId: "D6_PAUSED_AFTER_PHASE",
+        decision: pauseDecision,
+        dispatchedRunId: lastDispatchedRunId,
+        dispatchedRunExitCode: lastDispatchedRunExitCode,
+      });
+      entries.push(pauseEntry);
+      await appendDriverLog(logPath, pauseEntry);
+      return {
+        ok: true,
+        exitCode: ExitCode.OK,
+        finalStateId: "D6_PAUSED_AFTER_PHASE",
+        phases: entries,
+        problems: [],
+        warnings: [...warnings],
+        pausedAfterPhase: phase,
+      };
     }
 
     const nextSpecCandidate = nextPhaseSpecPath(specPath, phase, false);

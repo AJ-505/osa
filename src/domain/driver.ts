@@ -72,6 +72,8 @@ const DriveConfigShape = z.strictObject({
    *  does not claim a chat log is safe to commit. `DriveConfig` gets no `chat_log_id` field: a
    *  drive's log id **is** its `driver_run_id`. Implements PHASE_10_SPEC.md §3.9. */
   chat_log_gitignored: z.boolean().default(true),
+  /** Pause cleanly after completing this phase (1-based), instead of dispatching the next one; absent means run to completion. The pause is enforced by `runDrive`'s orchestration, not the pure decision core. */
+  stop_after_phase: z.number().int().min(1).optional(),
 });
 
 /**
@@ -127,6 +129,7 @@ export const DRIVER_STATE_IDS = [
   "D3_BUILD_COMPLETE_PRESENT",
   "D4_NEITHER_PRESENT",
   "D5_BOTH_PRESENT",
+  "D6_PAUSED_AFTER_PHASE",
 ] as const;
 
 /** A member of {@link DRIVER_STATE_IDS}. */

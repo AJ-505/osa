@@ -55,7 +55,7 @@ import type { ProviderId } from "../domain/run.ts";
 import type { ResearchStageInput, ResearchStageResult } from "../research/stage.ts";
 import { runArchitectureDecision, runSpecStage, specDirRel } from "./spec.ts";
 import type { SpecStageResult } from "./spec.ts";
-import { executorContextRel, initialExecutorContext, runStep14, step14DirRel } from "./step14.ts";
+import { assumptionCorrectionBlock, executorContextRel, initialExecutorContext, runStep14, step14DirRel } from "./step14.ts";
 import { writeRunSummary } from "./summary.ts";
 import { plainChoices } from "./plain-choices.ts";
 import { caveatFor, createCodeSearcher } from "../code-index/searcher.ts";
@@ -73,6 +73,7 @@ import { describeIndependence } from "../domain/independence.ts";
 import type { Seat } from "../domain/independence.ts";
 import { runPreflight } from "../verify/preflight.ts";
 import type { PreflightSummary } from "../verify/preflight.ts";
+import { isReusableSpec, markProgress } from "./progress.ts";
 
 /** Flags of `osa "<prompt>"`. */
 export interface OsaCommandOptions {
@@ -120,6 +121,9 @@ export interface OsaCommandOptions {
   readonly acceptRisky?: boolean;
   /** Answers to intake's recommended questions, keyed by the question text. */
   readonly answers?: Readonly<Record<string, string>>;
+  readonly acceptedAssumptions?: readonly string[];
+  readonly assumptionCorrections?: readonly { readonly assumption: string; readonly correction: string }[];
+  readonly stopAfterPhase?: number;
 }
 
 /** Collaborators; every field defaults to the real thing. */
@@ -183,6 +187,8 @@ export interface OsaRunReport {
   readonly prd_path: string | null;
   readonly prd_sha256: string | null;
   readonly assumptions: { readonly risky: number; readonly safe: number; readonly defaulted: number };
+  readonly acceptedAssumptions?: readonly string[];
+  readonly assumptionCorrections?: readonly { readonly assumption: string; readonly correction: string }[];
   /** Research summary, `null` until the research stage has run. */
   readonly research: { readonly skipped: boolean; readonly items: number; readonly docSources: number; readonly papers: number; readonly repos: number; readonly crossChecked: boolean } | null;
   /** Spec artifacts, `null` until the spec stage has run. */
@@ -193,6 +199,7 @@ export interface OsaRunReport {
   readonly tldr: readonly string[] | null;
   /** Build summary, `null` until the build stage has run (or when `--spec-only`). */
   readonly build: { readonly ok: boolean; readonly exit_code: number; readonly phases_run: number; readonly final_state: string } | null;
+  readonly paused_after_phase?: number | null;
   /** What the agents between spec and build, and the application check, did; `null` until they have run. */
   readonly agents: {
     readonly architecture: { readonly chosen: string; readonly why: string; readonly provider: string } | null;
@@ -485,6 +492,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     spec_gate: null,
     tldr: null,
     build: null,
+    paused_after_phase: null,
     agents: null,
     review: { author: seatKey(seatPlan.review.author), reviewer: seatKey(seatPlan.review.reviewer), level: seatPlan.review.level, text: reviewText },
     summary_path: null,
@@ -493,14 +501,15 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   });
   let carried: Pick<ResumeState, "spec" | "research" | "architecture" | "implications" | "tldr">;
   let specGateRecord: SpecGateRecord;
-  if (opts.fromSpec === true) {
+  const reusable = opts.fromSpec === true ? null : await isReusableSpec(opts.repoDir, runId, outcome.record.sha256);
+  if (opts.fromSpec === true || reusable?.reusable === true) {
     const saved = await readResumeState(opts.repoDir, runId);
     if (saved === null) {
       return stoppedAtSpec(["There is no saved state for this run to carry on from (resume-state.json is missing or unreadable), so it cannot continue without redoing the research and spec."]);
     }
     try {
       // A build that had begun has added later phases' specs beside the approved ones, so what must still hold is that the approved files are intact.
-      specGateRecord = opts.resumeBuild === true ? await verifyApprovedSpecIntact(opts.repoDir, runId, outcome.record.sha256) : await verifySpecGate(opts.repoDir, runId, outcome.record.sha256);
+      specGateRecord = reusable?.reusable === true ? reusable.record : (opts.resumeBuild === true ? await verifyApprovedSpecIntact(opts.repoDir, runId, outcome.record.sha256) : await verifySpecGate(opts.repoDir, runId, outcome.record.sha256));
     } catch (err) {
       return stoppedAtSpec([err instanceof Error ? err.message : String(err)]);
     }
@@ -508,6 +517,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     track.stage = "spec";
     warnings.push("This run was carried on from its saved spec: intake, research and spec were not repeated.");
     await events.emit("run_resumed", { spec_gate_sha256: specGateRecord.spec_gate_sha256 });
+    if (reusable?.reusable === true) await events.emit("spec_reused", { spec_gate_sha256: specGateRecord.spec_gate_sha256, totalPhases: saved.spec.totalPhases });
   } else {
     // ---- research (unattended from here on; the locked PRD is re-verified between every stage) ----
     await assertPrdUnchanged(opts.repoDir, runId, "before research", events, pinned);
@@ -522,6 +532,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     });
     warnings.push(...research.warnings);
     await assertPrdUnchanged(opts.repoDir, runId, "after research", events, pinned);
+    try { await markProgress(opts.repoDir, runId, "research", new Date().toISOString()); await events.emit("progress_marked", { stage: "research" }); } catch (err) { warnings.push(`Could not persist research progress: ${err instanceof Error ? err.message : String(err)}`); }
 
     // ---- spec (research output -> spec input is a trimmed handoff; the PRD itself is passed verbatim) ----
     track.stage = "spec";
@@ -605,6 +616,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
 
     await commitPaths(opts.repoDir, `chore: spec for OSA run ${runId}`, [specDirRel(runId)]);
     await assertPrdUnchanged(opts.repoDir, runId, "after spec", events, pinned);
+    try { await markProgress(opts.repoDir, runId, "spec", new Date().toISOString()); await events.emit("progress_marked", { stage: "spec" }); } catch (err) { warnings.push(`Could not persist spec progress: ${err instanceof Error ? err.message : String(err)}`); }
 
     // Write spec-gate.json after the spec is finalized (not committed, per AC 15).
     specGateRecord = await writeSpecGate(opts.repoDir, runId, outcome.record.sha256);
@@ -680,6 +692,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     // Saved now, at the gate, so a server restart while the person decides does not cost the research and spec (see resume-state.ts).
     await writeResumeState(opts.repoDir, { schema_version: 1, run_id: runId, ...carried, created_at: new Date().toISOString() });
   }
+  try { await markProgress(opts.repoDir, runId, "agents", new Date().toISOString()); await events.emit("progress_marked", { stage: "agents" }); } catch (err) { warnings.push(`Could not persist agents progress: ${err instanceof Error ? err.message : String(err)}`); }
   const { architecture, implications } = carried;
   const tldrLines = carried.tldr;
   const specAbs = repoRelToAbs(opts.repoDir, carried.spec.specPath);
@@ -843,6 +856,8 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
 
   // ---- build: the existing cross-provider driver, with PRD-integrity and step-14 hooks around every phase ----
   await events.emit("build_started", {});
+  if (opts.acceptedAssumptions !== undefined) await events.emit("assumption_accepted", { count: opts.acceptedAssumptions.length, assumptions: [...opts.acceptedAssumptions] });
+  if (opts.assumptionCorrections !== undefined) for (const c of opts.assumptionCorrections) await events.emit("assumption_corrected", { assumption: c.assumption, correction: c.correction });
   track.stage = "build";
   const stageNotes: StageNote[] = [];
   const oneLiners: string[] = [];
@@ -878,7 +893,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   if (buildResume === null) {
     try {
       const firstQuery = `${outcome.prd.tldr.join(" ")} ${await readFile(specAbs, "utf8")}`;
-      await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)), "utf8");
+      await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)) + assumptionCorrectionBlock(opts.assumptionCorrections), "utf8");
       await commitPaths(opts.repoDir, `chore: initial phase context for OSA run ${runId}`, [step14DirRel(runId)]);
     } catch (err) {
       await searcher.close();
@@ -901,6 +916,20 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
       problems: [buildResume.reason],
     };
   } else {
+    // Corrections given now, when the build is carried on, must reach the phases still to be built: the context file the finished phases left was
+    // written without them, so they are added to it (once) before the next phase is dispatched.
+    const carriedCorrections = assumptionCorrectionBlock(opts.assumptionCorrections);
+    if (carriedCorrections !== "" && buildResume.kind === "drive") {
+      try {
+        const existing = await readFile(repoRelToAbs(opts.repoDir, ctxRel), "utf8");
+        if (!existing.includes(carriedCorrections.trim())) {
+          await writeFile(repoRelToAbs(opts.repoDir, ctxRel), existing.trimEnd() + carriedCorrections, "utf8");
+          await commitPaths(opts.repoDir, `chore: assumption corrections added to the phase context for OSA run ${runId}`, [step14DirRel(runId)]);
+        }
+      } catch (err) {
+        warnings.push(`The assumption corrections could not be added to the phase context (${err instanceof Error ? err.message : String(err)}); the builder may not see them.`);
+      }
+    }
     // The phases already built: their notes feed the summary and the recap each later phase is given, and the project memory.
     for (let p = 1; p <= buildResume.lastFinishedPhase; p++) {
       let text = "";
@@ -936,6 +965,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     reviewer_prompt_path: ctxRel,
     ...(config.providers.rolePins !== undefined ? { role_pins: config.providers.rolePins } : {}),
     ...(config.providers.modelOverrides !== undefined ? { model_overrides: config.providers.modelOverrides } : {}),
+    ...(opts.stopAfterPhase !== undefined ? { stop_after_phase: opts.stopAfterPhase } : {}),
   });
 
   const hooks: DrivePhaseHooks = {
@@ -972,6 +1002,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
         events,
         trim: trimDeps,
         earlier: oneLiners,
+        ...(opts.assumptionCorrections !== undefined ? { assumptionCorrections: opts.assumptionCorrections } : {}),
         ...(violation !== null ? { extraProblems: [PRD_CHANGED_PLAIN] } : {}),
       });
       stageNotes.push({ phase: ctx.phase, ok: result.ok, summary: s14.summary });
@@ -987,7 +1018,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   try {
     driven =
       buildResume?.kind === "finished"
-        ? { ok: true, exitCode: ExitCode.OK, finalStateId: "D3_BUILD_COMPLETE_PRESENT", phases: [], problems: [], warnings: [] }
+        ? { ok: true, exitCode: ExitCode.OK, finalStateId: "D3_BUILD_COMPLETE_PRESENT", phases: [], problems: [], warnings: [], pausedAfterPhase: null }
         : await runDrive(driveConfig, { ...(deps.drive ?? {}), runProcessFn: accountedRunProcess(deps.drive?.runProcessFn ?? runProcess, acct), hooks });
   } finally {
     // The semantic index (when index.engine is "cbm") holds a child process; it never outlives the build.
@@ -997,7 +1028,10 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
 
   // ---- application check: only a build that finished can be exercised; unmet criteria FAIL the run ----
   let application: ApplicationVerdict | null = null;
-  if (driven.ok && config.agents.application) {
+  if (driven.pausedAfterPhase !== null) {
+    await events.emit("build_paused", { phase: driven.pausedAfterPhase, totalPhases: carried.spec.totalPhases });
+  }
+  if (driven.ok && driven.pausedAfterPhase === null && config.agents.application) {
     const canExecute = deps.canExecute ?? defaultCanExecute;
     const provider = chooseApplicationProvider(config.agents, config.providers.pair, canExecute);
     application = await runApplicationAgent({
@@ -1016,7 +1050,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     });
     const appDir = await writeApplicationReport(opts.repoDir, runId, application);
     await commitPaths(opts.repoDir, `chore: application check for OSA run ${runId}`, [appDir]);
-  } else if (driven.ok) {
+  } else if (driven.ok && driven.pausedAfterPhase === null) {
     warnings.push("The application check is switched off (agents.application is false): nobody ran the finished project against the acceptance criteria.");
   }
   const applicationFailed = application !== null && !application.passed;
@@ -1040,8 +1074,8 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   const tb = acct.breakdown(null);
   const summaryPath = await writeRunSummary(opts.repoDir, runId, {
     prd: outcome.prd,
-    outcome: driven.ok && !applicationFailed ? "finished" : "stopped",
-    stoppedBecause: !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check against the requirements." : null,
+    outcome: driven.ok && driven.pausedAfterPhase === null && !applicationFailed ? "finished" : "stopped",
+    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check against the requirements." : null,
     stages: stageNotes,
     lockedRiskyAssumptions: outcome.prd.assumptions.filter((a) => a.risk === "risky").map((a) => a.text),
     ...(opts.acceptRisky === true ? { lockedDefaultedAssumptions: outcome.prd.assumptions.filter((a) => a.risk === "defaulted").map((a) => a.text) } : {}),
@@ -1054,9 +1088,10 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   await commitPaths(opts.repoDir, `chore: run summary for OSA run ${runId}`, [summaryPath]);
   await assertPrdUnchanged(opts.repoDir, runId, "end of run", events, pinned);
 
-  await recordMemory({
+  // A deliberate pause is not an outcome: recording it as "stopped" would put a planned stop into the project and global memory as a failure.
+  if (driven.pausedAfterPhase === null) await recordMemory({
     outcome: driven.ok && !applicationFailed ? "finished" : "stopped",
-    stoppedBecause: !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check." : null,
+    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check." : null,
     application,
   });
 
@@ -1064,12 +1099,15 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   return {
     ...base,
     generated_at: new Date().toISOString(),
-    ok: driven.ok && !applicationFailed,
+    ok: driven.ok && driven.pausedAfterPhase === null && !applicationFailed,
     exit_code: exitCode,
-    stage: !driven.ok ? "build" : applicationFailed ? "verify" : "done",
+    stage: !driven.ok || driven.pausedAfterPhase !== null ? "build" : applicationFailed ? "verify" : "done",
     spec_gate: { spec_gate_sha256: specGateRecord.spec_gate_sha256, prd_sha256: specGateRecord.prd_sha256 },
+    acceptedAssumptions: opts.acceptedAssumptions ?? [],
+    assumptionCorrections: opts.assumptionCorrections ?? [],
     tldr: tldrLines,
     build: { ok: driven.ok, exit_code: driven.exitCode, phases_run: new Set(driven.phases.map((p) => p.dispatched_run_id).filter((id): id is string => id !== null)).size, final_state: driven.finalStateId },
+    paused_after_phase: driven.pausedAfterPhase,
     agents: {
       architecture,
       implications,

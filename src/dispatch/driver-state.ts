@@ -125,6 +125,8 @@ export function classifyDriverState(input: DriverStepInput): DriverStateId {
       const exhaustive: never = input;
       throw new InternalError(`classifyDriverState: unreachable input kind`, { input: exhaustive });
     }
+    // Note: the pure classifier never returns "D6_PAUSED_AFTER_PHASE" for any of its three input
+    // kinds -- the pause is decided one layer up, in runDrive, from DriveConfig.stop_after_phase.
   }
 }
 
@@ -207,6 +209,11 @@ export function decideDriverStep(stateId: DriverStateId, ctx: DriverDecisionCont
         nextSpecPath: null,
         exitCode: ExitCode.DRIVER_HALTED_INCOHERENT,
       };
+    case "D6_PAUSED_AFTER_PHASE":
+      throw new InternalError(
+        "decideDriverStep: D6_PAUSED_AFTER_PHASE is produced by the orchestrator, not the pure decision core",
+        { stateId },
+      );
     default: {
       const exhaustive: never = stateId;
       throw new InternalError(`decideDriverStep: unreachable state id`, { stateId: exhaustive });

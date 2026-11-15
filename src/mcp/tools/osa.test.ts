@@ -630,6 +630,260 @@ test("a build interrupted inside phase 2 is carried on from phase 2: phase 1 is 
   assert.equal(names.filter((n) => n === "step14_done").length, 3, "one closing pass per phase, none repeated for phase 1");
 });
 
+test("a build whose phase 2 dispatch errors (D1_RUN_ERRORED) with phase 1 finished is resumable: osa_status offers it with its spec_sha256, osa_build carries it on from phase 2, and the errored result is kept as mcp-result.errored.json", async () => {
+  const repoDir = await tempGitRepo();
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  let errorInPhase2 = true;
+  // A build that "works" without a provider, except phase 2's dispatch fails the first time: it returns ok:false, so the driver returns the
+  // D1_RUN_ERRORED final state (it does not throw) and the pipeline records a report with ok:false, stage "build" and that final state.
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    dispatched.push(rc.phase);
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    if (rc.phase === 2 && errorInPhase2) return { ok: false, exitCode: 1, turns: [], halt: null, problems: ["phase 2 dispatch failed"], warnings: [] };
+    await writeFile(`${repoDir}/work-phase${String(rc.phase)}.txt`, `phase ${String(rc.phase)} done\n`, "utf8");
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    git("add", "-A");
+    git("commit", "-q", "-m", `phase ${String(rc.phase)} work`);
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
+
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const approved = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in approved) && approved.status === "started");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1, 2], "phase 1 finished and phase 2 was dispatched and errored");
+
+  // The run errored, not interrupted: its mcp-result.json carries a D1_RUN_ERRORED report, not a cancel and not a thrown error.
+  const result = JSON.parse(await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.json`, "utf8")) as { cancelled: boolean; report: OsaRunReport };
+  assert.equal(result.cancelled, false);
+  assert.equal(result.report.ok, false);
+  assert.equal(result.report.build?.final_state, "D1_RUN_ERRORED");
+
+  // osa_status offers it as resumable: stopped at the build stage, with the spec hash to confirm and the carry-on wording.
+  const errored = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in errored));
+  assert.equal(errored.state, "stopped");
+  assert.equal(errored.stage, "build");
+  assert.match(errored.message, /stopped with an error after phase 1 of 2/);
+  assert.match(errored.message, /carried on/);
+  assert.match(errored.message, /calling osa_build/);
+  assert.equal(errored.spec_sha256, gate.spec_sha256, "osa_status gives the spec_sha256 to confirm the carry-on");
+
+  // osa_build with that spec hash carries it on through the existing resume path, from phase 2; phase 1 is kept.
+  errorInPhase2 = false;
+  dispatched.length = 0;
+  const carried = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in carried) && carried.status === "started", JSON.stringify(carried));
+  assert.match(carried.message, /phases 1 to 1 had finished and are kept/);
+  // The consumed errored result is preserved under a new name, so the carried-on run no longer reads as stopped.
+  await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.errored.json`, "utf8");
+  await waitForJobs();
+
+  assert.deepEqual(dispatched, [2], "phase 1 was not built again; only phase 2 was redone");
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "finished", done.message);
+  const report = done.report as OsaRunReport;
+  assert.equal(report.ok, true, JSON.stringify(report.problems));
+  assert.ok(report.warnings.some((w) => /carried on from phase 2/.test(w)), JSON.stringify(report.warnings));
+  assert.equal(await readFile(`${repoDir}/work-phase1.txt`, "utf8"), "phase 1 done\n", "phase 1's work was kept across the errored-build carry-on");
+  const names = await eventNames(repoDir, plan.run_id);
+  assert.equal(names.filter((n) => n === "run_resumed").length, 1, "the carry-on went through the resume path, once");
+});
+
+/** A fake phase dispatcher that commits each phase's work, like the real one; used by the feature E tests. */
+function committingDispatcher(repoDir: string, dispatched: number[]): never {
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  return (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    dispatched.push(rc.phase);
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    await writeFile(`${repoDir}/work-phase${String(rc.phase)}.txt`, `phase ${String(rc.phase)} done\n`, "utf8");
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    git("add", "-A");
+    git("commit", "-q", "-m", `phase ${String(rc.phase)} work`);
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+}
+
+test("feature E: stop_after_phase=1 pauses a two-phase build after phase 1: osa_status shows paused with the spec_sha256, and osa_build resumes at phase 2 and finishes", async () => {
+  const repoDir = await tempGitRepo();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn: committingDispatcher(repoDir, dispatched) } } };
+
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const approved = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, stop_after_phase: 1 }, deps);
+  assert.ok(!("refusal" in approved) && approved.status === "started", JSON.stringify(approved));
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1], "only phase 1 was built before the pause");
+
+  const paused = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in paused));
+  assert.equal(paused.state, "paused");
+  assert.equal(paused.stage, "build");
+  assert.match(paused.message, /paused after phase 1 of 2/);
+  assert.match(paused.message, /resume at phase 2/);
+  assert.equal(paused.spec_sha256, gate.spec_sha256, "osa_status gives the spec_sha256 to approve the next phase");
+  assert.equal((paused.report as OsaRunReport).paused_after_phase, 1);
+  assert.equal((paused.report as OsaRunReport).agents?.application ?? null, null, "a paused build is not exercised by the application check");
+  assert.equal((await eventNames(repoDir, plan.run_id)).filter((n) => n === "build_paused").length, 1);
+  assert.equal((paused.report as OsaRunReport).stage, "build", "a paused build's report is at the build stage, not done");
+  assert.equal((await eventNames(repoDir, plan.run_id)).filter((n) => n === "step14_done").length, 1, "phase 1's review and notes ran before the pause, and nothing after it");
+  await assert.rejects(readFile(`${repoDir}/BUILD_COMPLETE.md`, "utf8"), "a build paused after phase 1 has not completed");
+  assert.ok(!(await eventNames(repoDir, plan.run_id)).includes("memory_written"), "a deliberate pause is not written to project memory as a stopped run");
+
+  // Approving again, with no stop_after_phase, resumes at phase 2, keeps phase 1 and runs to the end.
+  dispatched.length = 0;
+  const resumed = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in resumed) && resumed.status === "started", JSON.stringify(resumed));
+  assert.match(resumed.message, /paused build is resumed: phases 1 to 1 had finished and are kept, and it carries on from phase 2/);
+  assert.doesNotMatch(resumed.message, /folded back|redone/, "nothing is folded back or redone when a paused build is resumed");
+  await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.paused.json`, "utf8");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [2], "phase 1 was not built again");
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "finished", done.message);
+  assert.equal(await readFile(`${repoDir}/work-phase1.txt`, "utf8"), "phase 1 done\n");
+  assert.ok((await eventNames(repoDir, plan.run_id)).includes("memory_written"), "the finished run IS written to memory (so the absence at the pause means something)");
+});
+
+test("feature E: a paused build refuses a wrong spec_sha256 and builds nothing, and a paused result marked cancelled is no longer offered as paused", async () => {
+  const repoDir = await tempGitRepo();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn: committingDispatcher(repoDir, dispatched) } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, stop_after_phase: 1 }, deps);
+  await waitForJobs();
+
+  const wrong = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: "0".repeat(64), decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok("refusal" in wrong && /spec_sha256 does not match/.test(wrong.refusal));
+  assert.deepEqual(dispatched, [1], "the refused call built nothing");
+
+  const resultPath = `${repoDir}/.osa/runs/${plan.run_id}/mcp-result.json`;
+  const result = JSON.parse(await readFile(resultPath, "utf8")) as Record<string, unknown>;
+  await writeFile(resultPath, JSON.stringify({ ...result, cancelled: true }), "utf8");
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.notEqual(st.state, "paused");
+  const refused = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok("refusal" in refused && /No spec is waiting/.test(refused.refusal));
+});
+
+test("feature C: osa_spec on a run that already has a complete matching spec reuses it: spec_reused is true, research and spec are not written again, and osa_status shows the reuse; a first osa_spec reports spec_reused false", async () => {
+  const repoDir = await tempGitRepo();
+  const deps = realDeps(true);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  const first = await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  assert.ok(!("refusal" in first));
+  assert.equal(first.spec_reused, false, "a first spec is written, not reused");
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const writtenBefore = (await eventNames(repoDir, plan.run_id)).filter((n) => n === "spec_written").length;
+  assert.equal(writtenBefore, 1);
+
+  // The server is lost before the person decides; the person (or the assistant) calls osa_spec again on the same plan.
+  forgetJobsAsIfRestarted();
+  const again = await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  assert.ok(!("refusal" in again), JSON.stringify(again));
+  assert.equal(again.spec_reused, true, "the existing matching spec is reused");
+  assert.match(again.message, /reused/);
+  const regate = await awaitingGate(repoDir, plan.run_id);
+  assert.equal(regate.spec_sha256, gate.spec_sha256, "the reused spec is the one the person was shown");
+  const names = await eventNames(repoDir, plan.run_id);
+  assert.equal(names.filter((n) => n === "spec_written").length, 1, "the spec was not written a second time");
+  assert.ok(names.includes("spec_reused"));
+  assert.ok(regate.recent_events.some((e) => e.event === "spec_reused") || names.includes("spec_reused"), "the reuse is visible in the run's event stream");
+
+  await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: regate.spec_sha256 as string, decision: "cancel", accept_risky_assumptions: false });
+  await waitForJobs();
+});
+
+test("an errored build with zero finished phases is not offered for resume: osa_status shows a plain stopped run (no spec_sha256) and osa_build refuses", async () => {
+  const repoDir = await tempGitRepo();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  // phase 1's dispatch fails before any phase finishes: D1_RUN_ERRORED with nothing committed to carry on from.
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    dispatched.push(rc.phase);
+    return { ok: false, exitCode: 1, turns: [], halt: null, problems: ["phase 1 dispatch failed"], warnings: [] };
+  }) as never;
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
+
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const approved = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in approved) && approved.status === "started");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1], "the build errored on phase 1");
+
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.equal(st.state, "stopped");
+  assert.equal(st.spec_sha256, null, "a build with no finished phase is not offered for resume");
+  assert.doesNotMatch(st.message, /carried on/);
+
+  const refused = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok("refusal" in refused && /No spec is waiting/.test(refused.refusal));
+});
+
+test("a build stopped with osa_cancel stays final and is never offered for errored resume: osa_status reports cancelled and osa_build refuses (AC5)", async () => {
+  const repoDir = await tempGitRepo();
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  // phase 1 finishes and commits; phase 2 hangs as a stuck agent would, so the run can be cancelled mid-build.
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    dispatched.push(rc.phase);
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    if (rc.phase === 2) return new Promise(() => undefined);
+    await writeFile(`${repoDir}/work-phase${String(rc.phase)}.txt`, `phase ${String(rc.phase)} done\n`, "utf8");
+    await writeFile(`${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    git("add", "-A");
+    git("commit", "-q", "-m", `phase ${String(rc.phase)} work`);
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
+
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const approved = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in approved) && approved.status === "started");
+  for (let i = 0; i < 300 && dispatched.length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(dispatched, [1, 2], "phase 1 finished and phase 2 is running (hung)");
+
+  const stopped = await cancelOsaRun({ repo_dir: repoDir, run_id: plan.run_id }, { waitMs: 300 });
+  assert.equal(stopped.status, "cancelled");
+
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.equal(st.state, "cancelled", "a cancelled build stays final; it is never reclassified as errored-resumable");
+  assert.equal(st.spec_sha256, null);
+  assert.doesNotMatch(st.message, /carried on/);
+
+  const refused = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok("refusal" in refused && /No spec is waiting/.test(refused.refusal), "a cancelled build cannot be carried on through osa_build");
+});
+
 test("only one run per repository at a time; a second must wait", async () => {
   const repoDir = await tempGitRepo();
   let release: () => void = () => undefined;
@@ -692,6 +946,17 @@ test("the tools are registered on the server with the descriptions that tell the
   assert.match(tools["osa_build"]?.description ?? "", /never set accept_risky_assumptions yourself/i);
   assert.match(tools["osa_build"]?.description ?? "", /spec_sha256/);
   assert.match(tools["osa_status"]?.description ?? "", /awaiting_confirmation/);
+});
+
+test("the build and status descriptions tell the assistant about the per-item assumption inputs, stop_after_phase, resuming an errored build and the paused state", () => {
+  const server = buildMcpServer() as unknown as { _registeredTools: Record<string, { description?: string }> };
+  const build = server._registeredTools["osa_build"]?.description ?? "";
+  assert.match(build, /accepted_assumptions/);
+  assert.match(build, /assumption_corrections/);
+  assert.match(build, /stop_after_phase/);
+  assert.match(build, /stopped with an error/i, "errored-build resume is described");
+  assert.match(build, /never set accept_risky_assumptions yourself/i, "the safety rule is kept");
+  assert.match(server._registeredTools["osa_status"]?.description ?? "", /paused/);
 });
 
 test("osa_plan returns scope, recommended_questions, and defaulted_assumptions; safe_assumptions excludes defaulted", async () => {
@@ -815,5 +1080,242 @@ test("osa_cancel: a run parked at the post-spec gate is released and ends; an un
   assert.ok(!("refusal" in nextStarted) && nextStarted.status === "started", "a cancel at the gate leaves the repository free");
   const nextGate = await awaitingGate(repoDir, next.run_id);
   await startOsaBuild({ repo_dir: repoDir, run_id: next.run_id, spec_sha256: nextGate.spec_sha256 as string, decision: "cancel", accept_risky_assumptions: false }, deps);
+  await waitForJobs();
+});
+
+// ---- feature D: per-item risky-assumption acceptance and corrections (Phase 4) ---------------------------------------------------
+// The sample plan carries exactly one risky assumption (matched by /personal data/ above); item 1 is that assumption.
+
+test("feature D: osa_build accepts a risky assumption by its 1-based index; the build starts and finishes", async () => {
+  const repoDir = await tempGitRepo();
+  const deps = withFakeBuild(realDeps(true), repoDir);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const st = await awaitingGate(repoDir, plan.run_id);
+  // accept_risky_assumptions stays false: the one risky item is accepted per item, by its index.
+  const released = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: st.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, accepted_assumptions: [1] }, deps);
+  assert.ok(!("refusal" in released) && released.status === "started", "accepting the risky item by index opens the gate");
+  await waitForJobs();
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done) && done.state === "finished", !("refusal" in done) ? done.message : "");
+});
+
+test("feature D: osa_build accepts a risky assumption by its exact text; the build starts and finishes", async () => {
+  const repoDir = await tempGitRepo();
+  const deps = withFakeBuild(realDeps(true), repoDir);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  const risky = plan.risky_assumptions[0] as string;
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const st = await awaitingGate(repoDir, plan.run_id);
+  const released = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: st.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, accepted_assumptions: [risky] }, deps);
+  assert.ok(!("refusal" in released) && released.status === "started", "accepting the risky item by its exact text opens the gate");
+  await waitForJobs();
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done) && done.state === "finished", !("refusal" in done) ? done.message : "");
+});
+
+test("feature D: a risky assumption neither accepted nor corrected blocks the lock and builds nothing (AC10)", async () => {
+  const repoDir = await tempGitRepo();
+  const deps = realDeps(true);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const st = await awaitingGate(repoDir, plan.run_id);
+  const base = { repo_dir: repoDir, run_id: plan.run_id, spec_sha256: st.spec_sha256 as string, decision: "lock" as const, accept_risky_assumptions: false };
+
+  // An empty accepted list leaves the one risky item outstanding: refused, naming the item.
+  const none = await startOsaBuild({ ...base, accepted_assumptions: [] });
+  assert.ok("refusal" in none && /remain unaccepted/.test(none.refusal) && /personal data/.test(none.refusal));
+
+  // An out-of-range index (there is only item 1) accepts nothing and still blocks: a stale/mistyped index never accepts the wrong item.
+  const stale = await startOsaBuild({ ...base, accepted_assumptions: [2] });
+  assert.ok("refusal" in stale && /accepted assumption 2 matches no risky assumption/.test(stale.refusal), "a stale index is named in the refusal, never silently ignored");
+
+  assert.deepEqual(runningJobs(), [plan.run_id], "every block left the run waiting at the gate");
+  assert.ok(!(await eventNames(repoDir, plan.run_id)).includes("step14_done"), "nothing was built by a blocked lock");
+
+  await startOsaBuild({ ...base, decision: "cancel" });
+  await waitForJobs();
+});
+
+test("feature D: an assumption_correction is recorded in the events and run report and reaches the builder context (AC9)", async () => {
+  // Exercised on the carried-on (post-restart) path, where osa_build threads the resolved texts/corrections into the launched job;
+  // the next test covers the normal path, where the pipeline is already waiting at the gate.
+  const repoDir = await tempGitRepo();
+  // A capturing dispatcher: it records the executor context handed to each phase (step14 overwrites the file per phase, so the
+  // first phase's context — the one carrying the correction overlay — must be captured at dispatch time, not read after the build).
+  const seenContexts: string[] = [];
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    const ctxPath = `${repoDir}/${rc.spec_path.replace(/\/spec\/[^/]+$/, "/step14/executor-context.md")}`;
+    try { seenContexts.push(await readFile(ctxPath, "utf8")); } catch { /* no context yet */ }
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+  const realistic = realDeps(true);
+  const deps: OsaToolDeps = { ...realistic, pipeline: { ...(realistic.pipeline ?? {}), drive: { runDispatchFn } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  const risky = plan.risky_assumptions[0] as string;
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const before = await awaitingGate(repoDir, plan.run_id);
+  forgetJobsAsIfRestarted();
+
+  const correction = "we only store anonymised aggregates, never personal data";
+  const released = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: before.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, assumption_corrections: [{ target: 1, correction }] }, deps);
+  assert.ok(!("refusal" in released) && released.status === "started", "a correction satisfies the item it targets, so the lock is not blocked");
+  await waitForJobs();
+
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done) && done.state === "finished", !("refusal" in done) ? done.message : "");
+  const report = done.report as OsaRunReport;
+  assert.deepEqual(report.assumptionCorrections, [{ assumption: risky, correction }], "the report carries the correction bound to the real assumption text");
+  assert.deepEqual(report.acceptedAssumptions, [risky], "a corrected item also counts as accepted");
+  const names = await eventNames(repoDir, plan.run_id);
+  assert.ok(names.includes("assumption_accepted") && names.includes("assumption_corrected"), "both decisions are observable in the event stream");
+  const withOverlay = seenContexts.find((c) => c.includes("Authoritative assumption corrections"));
+  assert.ok(withOverlay !== undefined && withOverlay.includes(correction), "the correction is handed to a build phase as authoritative context");
+});
+
+test("feature D: on the normal path (the run is still waiting at the gate, no restart) a correction and an acceptance reach the events, the report and the builder context", async () => {
+  const repoDir = await tempGitRepo();
+  const seenContexts: string[] = [];
+  const contextByPhase = new Map<number, string>();
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    const ctxPath = `${repoDir}/${rc.spec_path.replace(/\/spec\/[^/]+$/, "/step14/executor-context.md")}`;
+    try {
+      const ctx = await readFile(ctxPath, "utf8");
+      seenContexts.push(ctx);
+      contextByPhase.set(rc.phase, ctx);
+    } catch { /* no context yet */ }
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+  const realistic = realDeps(true);
+  const deps: OsaToolDeps = { ...realistic, pipeline: { ...(realistic.pipeline ?? {}), drive: { runDispatchFn } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  const risky = plan.risky_assumptions[0] as string;
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const before = await awaitingGate(repoDir, plan.run_id);
+  assert.deepEqual(runningJobs(), [plan.run_id], "the pipeline is already waiting at the gate: this is the fresh in-memory-gate path");
+
+  const correction = "we only store anonymised aggregates, never personal data";
+  const released = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: before.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, assumption_corrections: [{ target: 1, correction }] }, deps);
+  assert.ok(!("refusal" in released) && released.status === "started");
+  await waitForJobs();
+
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done) && done.state === "finished", !("refusal" in done) ? done.message : "");
+  const report = done.report as OsaRunReport;
+  assert.deepEqual(report.assumptionCorrections, [{ assumption: risky, correction }]);
+  assert.deepEqual(report.acceptedAssumptions, [risky]);
+  const names = await eventNames(repoDir, plan.run_id);
+  assert.ok(names.includes("assumption_accepted") && names.includes("assumption_corrected"));
+  assert.ok(seenContexts.some((c) => c.includes("Authoritative assumption corrections") && c.includes(correction)), "the correction reached the first build phase's context");
+  // step14 rewrites the context after every phase: the correction must survive that rewrite, so every phase is told, not only the first.
+  assert.deepEqual([...contextByPhase.keys()].sort(), [1, 2], "both phases of the two-phase build were dispatched with a context");
+  for (const [phase, ctx] of contextByPhase) {
+    assert.ok(ctx.includes("Authoritative assumption corrections") && ctx.includes(correction), `phase ${String(phase)}'s context carries the correction`);
+  }
+});
+
+test("feature D: a correction given when a build is carried on (paused resume) reaches the resumed phase's context", async () => {
+  const repoDir = await tempGitRepo();
+  const contextByPhase = new Map<number, string>();
+  const dispatched: number[] = [];
+  const inner = committingDispatcher(repoDir, dispatched) as unknown as (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => Promise<unknown>;
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    const ctxPath = `${repoDir}/${rc.spec_path.replace(/\/spec\/[^/]+$/, "/step14/executor-context.md")}`;
+    try { contextByPhase.set(rc.phase, await readFile(ctxPath, "utf8")); } catch { /* no context yet */ }
+    return inner(rc);
+  }) as never;
+  const realistic = realDeps(true);
+  const deps: OsaToolDeps = { ...realistic, pipeline: { ...(realistic.pipeline ?? {}), drive: { runDispatchFn } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  // Phase 1 is built with the risky item accepted outright, then the build pauses.
+  await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: true, stop_after_phase: 1 }, deps);
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1]);
+  assert.ok(!(contextByPhase.get(1) ?? "").includes("Authoritative assumption corrections"));
+
+  // On resume the person corrects the assumption: phase 2 must be told, though phase 1's step14 rewrote the context without any correction.
+  const correction = "we only store anonymised aggregates, never personal data";
+  const resumed = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false, assumption_corrections: [{ target: 1, correction }] }, deps);
+  assert.ok(!("refusal" in resumed) && resumed.status === "started", JSON.stringify(resumed));
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1, 2]);
+  const phase2 = contextByPhase.get(2) ?? "";
+  assert.ok(phase2.includes("Authoritative assumption corrections") && phase2.includes(correction), "the resumed phase's context carries the correction");
+});
+
+test("feature D: a correction given once holds for the whole build: it is kept for later resumes that do not repeat it, so phase 3 of a three-phase build paused twice still carries it, and the final report lists it", async () => {
+  const repoDir = await tempGitRepo();
+  const contextByPhase = new Map<number, string>();
+  const dispatched: number[] = [];
+  const inner = committingDispatcher(repoDir, dispatched) as unknown as (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => Promise<unknown>;
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    const ctxPath = `${repoDir}/${rc.spec_path.replace(/\/spec\/[^/]+$/, "/step14/executor-context.md")}`;
+    try { contextByPhase.set(rc.phase, await readFile(ctxPath, "utf8")); } catch { /* no context yet */ }
+    return inner(rc);
+  }) as never;
+  const realistic = realDeps(true);
+  const threePhases = FAKE_SPEC_REPLY.replace("=== TOTAL_PHASES ===\n2", "=== TOTAL_PHASES ===\n3");
+  assert.notEqual(threePhases, FAKE_SPEC_REPLY, "the fixture really was changed to three phases");
+  const deps: OsaToolDeps = { ...realistic, pipeline: { ...(realistic.pipeline ?? {}), textCall: fakeModel({ prd: samplePrd({ risky: true }), spec: threePhases }).call, drive: { runDispatchFn } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  const risky = plan.risky_assumptions[0] as string;
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const base = { repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock" as const };
+  const correction = "we only store anonymised aggregates, never personal data";
+
+  // Call 1 gives the correction and pauses after phase 1. Call 2 does NOT repeat it and pauses after phase 2. Call 3 does not repeat it either.
+  const c1 = await startOsaBuild({ ...base, accept_risky_assumptions: false, assumption_corrections: [{ target: 1, correction }], stop_after_phase: 1 }, deps);
+  assert.ok(!("refusal" in c1), JSON.stringify(c1));
+  await waitForJobs();
+  const c2 = await startOsaBuild({ ...base, accept_risky_assumptions: true, stop_after_phase: 2 }, deps);
+  assert.ok(!("refusal" in c2), JSON.stringify(c2));
+  await waitForJobs();
+  const c3 = await startOsaBuild({ ...base, accept_risky_assumptions: true }, deps);
+  assert.ok(!("refusal" in c3), JSON.stringify(c3));
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1, 2, 3]);
+
+  for (const phase of [1, 2, 3]) {
+    const ctx = contextByPhase.get(phase) ?? "";
+    assert.ok(ctx.includes("Authoritative assumption corrections") && ctx.includes(correction), `phase ${String(phase)}'s context carries the correction given in the first call`);
+  }
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done) && done.state === "finished", !("refusal" in done) ? done.message : "");
+  assert.deepEqual((done.report as OsaRunReport).assumptionCorrections, [{ assumption: risky, correction }], "the final report lists the correction though the last call did not repeat it");
+
+  // A later call that corrects the same assumption again replaces the earlier text (the person's latest word wins).
+  const stored = JSON.parse(await readFile(`${repoDir}/.osa/runs/${plan.run_id}/assumption-corrections.json`, "utf8")) as { assumption: string; correction: string }[];
+  assert.deepEqual(stored, [{ assumption: risky, correction }]);
+});
+
+test("feature D: a correction target that matches nothing, or two different corrections of one item, refuse the lock even with accept_risky_assumptions, and build nothing (no silent drop)", async () => {
+  const repoDir = await tempGitRepo();
+  const deps = realDeps(true);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const base = { repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock" as const };
+
+  const dangling = await startOsaBuild({ ...base, accept_risky_assumptions: true, assumption_corrections: [{ target: "a typo'd assumption", correction: "x" }] });
+  assert.ok("refusal" in dangling && /correction target .*typo'd assumption.* matches no risky assumption/.test(dangling.refusal), JSON.stringify(dangling));
+
+  const conflicting = await startOsaBuild({ ...base, accept_risky_assumptions: false, assumption_corrections: [{ target: 1, correction: "first" }, { target: 1, correction: "second" }] });
+  assert.ok("refusal" in conflicting && /more than one different correction/.test(conflicting.refusal), JSON.stringify(conflicting));
+
+  const mistypedAccept = await startOsaBuild({ ...base, accept_risky_assumptions: true, accepted_assumptions: [7] });
+  assert.ok("refusal" in mistypedAccept && /accepted assumption 7 matches no risky assumption/.test(mistypedAccept.refusal), JSON.stringify(mistypedAccept));
+
+  assert.deepEqual(runningJobs(), [plan.run_id], "every refusal left the run waiting at the gate");
+  assert.ok(!(await eventNames(repoDir, plan.run_id)).includes("step14_done"), "nothing was built");
+  await startOsaBuild({ ...base, decision: "cancel", accept_risky_assumptions: false });
   await waitForJobs();
 });

@@ -46,6 +46,21 @@ test("parseBabyPrd accepts a hand edit that changes content (what Edit at the lo
   assert.ok(parseBabyPrd(md).inScope.includes("Print a total and a per-file breakdown"));
 });
 
+test("parseBabyPrd clamps an over-long hand-edited in-scope line in memory", () => {
+  const md = renderBabyPrd(samplePrd()).replace("Print a total", "x".repeat(600));
+  const parsed = parseBabyPrd(md);
+  // samplePrd().inScope is ["Count words in one or more files", "Print a total"], so the
+  // clamped over-long line is inScope[1]; inScope[0] stays the short, untouched item.
+  assert.equal(parsed.inScope[0], "Count words in one or more files", "the short item is untouched");
+  assert.ok(parsed.inScope[1]!.length <= 400);
+  assert.match(parsed.inScope[1]!, /\[OSA: truncated, the planner wrote 600 characters\]$/);
+});
+
+test("parseBabyPrd still rejects a structurally broken hand edit", () => {
+  const md = renderBabyPrd(samplePrd()).replace("- [safe] Words are separated by whitespace.", "- [safe Words are separated by whitespace.");
+  assert.throws(() => parseBabyPrd(md), IntakeError);
+});
+
 test("applyRiskBackstop upgrades security/money/destructive/architecture 'safe' tags and never downgrades", () => {
   const prd = {
     ...samplePrd(),

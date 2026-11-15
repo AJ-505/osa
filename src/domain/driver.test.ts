@@ -155,8 +155,9 @@ test("DriveConfig (RP4) rejects an explicit reviewer_provider disagreeing with t
   }
 });
 
-test("DRIVER_STATE_IDS has exactly six members", () => {
-  assert.equal(DRIVER_STATE_IDS.length, 6);
+test("DRIVER_STATE_IDS has exactly seven members (the six driver states plus D6_PAUSED_AFTER_PHASE)", () => {
+  assert.equal(DRIVER_STATE_IDS.length, 7);
+  assert.ok(DRIVER_STATE_IDS.includes("D6_PAUSED_AFTER_PHASE"));
 });
 
 test("DRIVER_DECISION_KINDS has exactly three members", () => {

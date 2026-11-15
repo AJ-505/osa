@@ -24,6 +24,8 @@ import type { PreflightSummary } from "../verify/preflight.ts";
 import type { RunResult } from "./run-loop.ts";
 import { driverLogPath } from "../util/paths.ts";
 import { runDrive } from "./driver-loop.ts";
+import type { DriverDecisionContext, DriverStepInput } from "./driver-state.ts";
+import { classifyDriverState, decideDriverStep } from "./driver-state.ts";
 
 async function freshRepo(): Promise<string> {
   return mkdtemp(`${tmpdir()}/osa-driver-loop-test-`);
@@ -581,5 +583,129 @@ test("runDrive (PHASE_10_SPEC.md §8.1 AC1-a) a real two-phase drive, dispatched
   }
 });
 
+test("runDrive (PHASE_5 AC11) pauses cleanly after phase N < total: dispatches phase 1, runs its afterPhase hook, returns D6_PAUSED_AFTER_PHASE and does not dispatch phase 2", async () => {
+  const dir = await freshRepo();
+  try {
+    const config = baseDriveConfig(dir, { target_total_phases: 3, stop_after_phase: 1 });
+    const dispatchedPhases: number[] = [];
+    const afterPhaseCalls: number[] = [];
+    const result = await runDrive(config, {
+      runDispatchFn: async (runConfig) => {
+        dispatchedPhases.push(runConfig.phase);
+        await writeFile(`${dir}/PHASE_${String(runConfig.phase + 1)}_SPEC.md`, "next spec\n", "utf8");
+        return okResult();
+      },
+      hooks: {
+        afterPhase: async (ctx) => {
+          afterPhaseCalls.push(ctx.phase);
+        },
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.finalStateId, "D6_PAUSED_AFTER_PHASE");
+    assert.equal(result.pausedAfterPhase, 1);
+    assert.deepEqual(dispatchedPhases, [1]);
+    assert.deepEqual(afterPhaseCalls, [1]);
+    // No phase-2 entry exists in the driver log.
+    assert.ok(!result.phases.some((p) => p.phase === 2));
+    // The terminal entry is the pause.
+    assert.equal(result.phases[result.phases.length - 1]?.state_id, "D6_PAUSED_AFTER_PHASE");
+    assert.equal(result.phases[result.phases.length - 1]?.decision_kind, "stop");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runDrive (PHASE_5) stop_after_phase at the final phase does not pause; the build completes", async () => {
+  const dir = await freshRepo();
+  try {
+    const config = baseDriveConfig(dir, { target_total_phases: 2, stop_after_phase: 2 });
+    const result = await runDrive(config, {
+      runDispatchFn: async (runConfig) => {
+        if (runConfig.phase === 1) {
+          await writeFile(`${dir}/PHASE_2_SPEC.md`, "next spec\n", "utf8");
+        } else {
+          await writeFile(`${dir}/BUILD_COMPLETE.md`, "done\n", "utf8");
+        }
+        return okResult();
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.finalStateId, "D3_BUILD_COMPLETE_PRESENT");
+    assert.equal(result.pausedAfterPhase, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runDrive (PHASE_5) a failed phase is not paused: stop_after_phase=1 with an errored dispatch halts D1_RUN_ERRORED", async () => {
+  const dir = await freshRepo();
+  try {
+    const config = baseDriveConfig(dir, { target_total_phases: 3, stop_after_phase: 1 });
+    const result = await runDrive(config, {
+      runDispatchFn: async () => errResult(3, ["phase 1 dispatch failed"]),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 3);
+    assert.equal(result.finalStateId, "D1_RUN_ERRORED");
+    assert.equal(result.pausedAfterPhase, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runDrive (PHASE_5 T1) is byte-identical to today when stop_after_phase is absent: pausedAfterPhase is null", async () => {
+  const dir = await freshRepo();
+  try {
+    const config = baseDriveConfig(dir, { target_total_phases: 2 });
+    const dispatchedPhases: number[] = [];
+    const result = await runDrive(config, {
+      runDispatchFn: async (runConfig) => {
+        dispatchedPhases.push(runConfig.phase);
+        if (runConfig.phase === 1) {
+          await writeFile(`${dir}/PHASE_2_SPEC.md`, "next spec\n", "utf8");
+        } else {
+          await writeFile(`${dir}/BUILD_COMPLETE.md`, "done\n", "utf8");
+        }
+        return okResult();
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.finalStateId, "D3_BUILD_COMPLETE_PRESENT");
+    assert.deepEqual(dispatchedPhases, [1, 2]);
+    assert.equal(result.pausedAfterPhase, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("PHASE_5 pure-core totality: decideDriverStep throws InternalError for the orchestrator-only D6 id, and classifyDriverState never returns it", () => {
+  const ctx: DriverDecisionContext = {
+    currentPhase: 1,
+    startingPhase: 1,
+    startingSpecPath: "PHASE_1_SPEC.md",
+    maxPhases: 25,
+    nextSpecCandidatePath: "PHASE_2_SPEC.md",
+    runProblems: [],
+    runExitCode: null,
+    buildCompletePath: "BUILD_COMPLETE.md",
+  };
+  assert.throws(() => decideDriverStep("D6_PAUSED_AFTER_PHASE", ctx), InternalError);
+
+  const inputs: DriverStepInput[] = [
+    { kind: "not_dispatched" },
+    { kind: "run_errored" },
+    { kind: "run_completed", nextSpecPresent: true, buildCompletePresent: true },
+    { kind: "run_completed", nextSpecPresent: true, buildCompletePresent: false },
+    { kind: "run_completed", nextSpecPresent: false, buildCompletePresent: true },
+    { kind: "run_completed", nextSpecPresent: false, buildCompletePresent: false },
+  ];
+  for (const input of inputs) {
+    assert.notEqual(classifyDriverState(input), "D6_PAUSED_AFTER_PHASE");
+  }
+});
 
 

@@ -7,7 +7,7 @@
 
 import { z } from "zod";
 import { IntakeError } from "../domain/errors.ts";
-import { BabyPrdSchema, RESEARCH_MODULES } from "../domain/intake.ts";
+import { BabyPrdSchema, clampOversizePlanStrings, RESEARCH_MODULES } from "../domain/intake.ts";
 import type { Assumption, BabyPrd, RecommendedQuestion, ResearchItem, ResearchModule, ResearchPlan } from "../domain/intake.ts";
 
 const NONE = "(none)";
@@ -232,7 +232,7 @@ export function parseBabyPrd(markdown: string): BabyPrd {
     ...(recommendedQuestions.length > 0 ? { recommendedQuestions } : {}),
     ...(parseRequest(top.get(REQUEST_HEADING.slice(3))) !== undefined ? { request: parseRequest(top.get(REQUEST_HEADING.slice(3))) as string } : {}),
   };
-  const result = BabyPrdSchema.safeParse(candidate);
+  const result = BabyPrdSchema.safeParse(clampOversizePlanStrings(candidate).value);
   if (!result.success) {
     throw new IntakeError(`The baby PRD is not valid: ${z.prettifyError(result.error)}`, { issues: result.error.issues.length });
   }

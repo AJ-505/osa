@@ -11,6 +11,9 @@ import type { OsaEventName } from "./events.ts";
 import { runOsaCommand, renderOsaRunReport } from "./pipeline.ts";
 import type { OsaDeps } from "./pipeline.ts";
 import type { LockChoice, LockIO } from "./lock.ts";
+import { rm } from "node:fs/promises";
+import { readProgress } from "./progress.ts";
+import { resumeStatePath } from "./resume-state.ts";
 import { fakeModel, researchFetch, samplePrd, scriptedTextCall, tempGitRepo } from "./fixtures.test.ts";
 
 function io(choices: LockChoice[]): LockIO {
@@ -224,4 +227,65 @@ test("nudge: a narrow request, --yes, and a plan that already has answers are ne
     deps({ textCall: fakeModel({ prd: samplePrd({ broad: true }) }).call, interactive: true, io: io(["lock"]), nudgeIo: answered.io, runId: "33333333-3333-4333-8333-333333333333" }),
   );
   assert.deepEqual(answered.asked, [], "answers already supplied (for example by an MCP client): nothing more to ask");
+});
+
+// ---- Phase 2 (feature C): progress marks after each stage, and reuse of a complete spec on disk ----
+
+test("progress marks: a full spec run marks research, spec and agents on disk and emits the three progress_marked events in that order", async () => {
+  const repoDir = await tempGitRepo();
+  const events = new MemoryEventSink(RUN_ID);
+  await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call, events }));
+
+  const marks = await readProgress(repoDir, RUN_ID);
+  assert.notEqual(marks, null, "progress.json was written");
+  assert.notEqual(marks?.research, null, "research mark set");
+  assert.notEqual(marks?.spec, null, "spec mark set");
+  assert.notEqual(marks?.agents, null, "agents mark set");
+  // The marks are written in stage order, so their timestamps are non-decreasing.
+  assert.ok((marks?.research ?? "") <= (marks?.spec ?? ""), "research marked no later than spec");
+  assert.ok((marks?.spec ?? "") <= (marks?.agents ?? ""), "spec marked no later than agents");
+
+  const stages = events.events.filter((e) => e.event === "progress_marked").map((e) => e.data["stage"]);
+  assert.deepEqual(stages, ["research", "spec", "agents"], "one progress_marked per stage, in order");
+});
+
+test("spec reuse: a second run with a complete spec on disk takes the reuse branch, does not re-author the spec, and reaches the gate", async () => {
+  const repoDir = await tempGitRepo();
+  const first = new MemoryEventSink(RUN_ID);
+  const r1 = await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call, events: first }));
+  assert.equal(r1.stage, "spec");
+  assert.ok(first.names().includes("spec_written"), "the first run authored the spec");
+
+  // Same run id, same prompt: the spec, gate, resume-state and spec mark are all on disk now, so the spec must be reused, not rewritten.
+  const second = new MemoryEventSink(RUN_ID);
+  const r2 = await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call, events: second }));
+  assert.equal(r2.stage, "spec");
+  assert.ok(second.names().includes("spec_reused"), "the reuse branch was taken");
+  assert.ok(second.names().includes("run_resumed"), "reuse goes through the carried-state path");
+  assert.ok(!second.names().includes("spec_written"), "the spec was not authored again");
+  assert.ok(!second.names().includes("research_crosscheck"), "research did not run again");
+});
+
+test("spec reuse requires the carried state: a missing resume-state.json forces a full re-author", async () => {
+  const repoDir = await tempGitRepo();
+  await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call }));
+  await rm(resumeStatePath(repoDir, RUN_ID));
+
+  const second = new MemoryEventSink(RUN_ID);
+  const r2 = await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call, events: second }));
+  assert.equal(r2.stage, "spec");
+  assert.ok(!second.names().includes("spec_reused"), "no reuse without the carried resume-state");
+  assert.ok(second.names().includes("spec_written"), "the spec was authored again");
+});
+
+test("spec reuse is integrity-gated: a changed locked PRD on the second run forces a full re-author, never a stale reuse", async () => {
+  const repoDir = await tempGitRepo();
+  await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel().call }));
+
+  // A different plan renders a different baby-prd.md, so its locked-PRD hash no longer matches the saved spec gate.
+  const second = new MemoryEventSink(RUN_ID);
+  const r2 = await runOsaCommand({ prompt: "make me a word counter", files: [], repoDir, yes: true, json: false, build: false }, deps({ textCall: fakeModel({ prd: samplePrd({ risky: true }) }).call, events: second }));
+  assert.equal(r2.stage, "spec");
+  assert.ok(!second.names().includes("spec_reused"), "a changed locked PRD is never reused");
+  assert.ok(second.names().includes("spec_written"), "the spec was authored again against the new PRD");
 });

@@ -6,8 +6,8 @@
 import { neutralizeInstructions, wrapUntrusted } from "./untrusted.ts";
 import { z } from "zod";
 import { IntakeError } from "../domain/errors.ts";
-import { BabyPrdSchema, REQUEST_MAX_CHARS, RESEARCH_MODULES } from "../domain/intake.ts";
-import type { BabyPrd } from "../domain/intake.ts";
+import { BabyPrdSchema, REQUEST_MAX_CHARS, RESEARCH_MODULES, clampOversizePlanStrings } from "../domain/intake.ts";
+import type { BabyPrd, PlanClamp } from "../domain/intake.ts";
 import type { ProviderId } from "../domain/run.ts";
 import type { TextCall } from "../ports/text-provider.ts";
 import { applyRiskBackstop } from "./baby-prd.ts";
@@ -187,16 +187,21 @@ export function parseIntakeReply(text: string): BabyPrd {
   return parseIntakeReplyFull(text).prd;
 }
 
-/** Like {@link parseIntakeReply}, and also returns the quotes the model says it copied from the person's prompt (unchecked). */
-export function parseIntakeReplyFull(text: string): { readonly prd: BabyPrd; readonly quotes: readonly string[] } {
+/**
+ * Like {@link parseIntakeReply}, and also returns the quotes the model says it copied from the person's prompt (unchecked) and the record of any
+ * over-long free-text plan fields clamped to their schema limit before parsing (so an over-long plan is truncated with a visible marker rather than
+ * rejected; structural faults still hard-fail).
+ */
+export function parseIntakeReplyFull(text: string): { readonly prd: BabyPrd; readonly quotes: readonly string[]; readonly clamps: readonly PlanClamp[] } {
   const json = extractJsonObject(text);
   const isObject = typeof json === "object" && json !== null && !Array.isArray(json);
   const { statedRequirements, ...rest } = (isObject ? json : {}) as Record<string, unknown>;
-  const result = BabyPrdSchema.safeParse(isObject ? rest : json);
+  const { value: clamped, clamps } = clampOversizePlanStrings(isObject ? rest : json);
+  const result = BabyPrdSchema.safeParse(clamped);
   if (!result.success) {
     throw new IntakeError(`The reply did not match the required shape:\n${z.prettifyError(result.error)}`);
   }
-  return { prd: result.data, quotes: Array.isArray(statedRequirements) ? statedRequirements.filter((q): q is string => typeof q === "string") : [] };
+  return { prd: result.data, quotes: Array.isArray(statedRequirements) ? statedRequirements.filter((q): q is string => typeof q === "string") : [], clamps };
 }
 
 const squash = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
@@ -300,7 +305,10 @@ export async function runIntake(input: IntakeInput, deps: IntakeDeps): Promise<I
       continue;
     }
     try {
-      const { prd: parsed, quotes } = parseIntakeReplyFull(call.outcome.text);
+      const { prd: parsed, quotes, clamps } = parseIntakeReplyFull(call.outcome.text);
+      if (clamps.length > 0) {
+        await deps.events.emit("plan_truncated", { count: clamps.length, fields: clamps.map((c) => c.field), clamps });
+      }
       const { prd: backstopped, upgraded } = applyRiskBackstop(normalisePlan(parsed, input.maxItems));
       const withReq = withRequest(backstopped, input.prompt);
       const tagged = input.quoteStatedRules === true ? withStatedRequirements(withReq, verifiedQuotes(input.prompt, quotes)) : withReq;

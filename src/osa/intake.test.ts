@@ -56,12 +56,43 @@ test("intake with missing info yields tagged assumptions and emits assumptions_g
   assert.equal(ev?.data["safe"], 1);
 });
 
+test("runIntake truncates an over-long plan string with a marker, emits plan_truncated, and does not retry (AC1 plan side)", async () => {
+  const prd = { ...samplePrd(), inScope: ["z".repeat(600), "Print a total"], researchPlan: { ...samplePrd().researchPlan, topic: "t".repeat(300) } };
+  const { call, requests } = scriptedTextCall([JSON.stringify(prd)]);
+  const events = new MemoryEventSink();
+  const r = await runIntake(input, deps(call, events));
+  assert.equal(requests.length, 1, "an over-long plan is clamped on the first attempt, no retry");
+  assert.ok((r.prd.inScope[0] ?? "").length <= 400);
+  assert.ok(r.prd.researchPlan.topic.length <= 200);
+  assert.match(r.prd.inScope[0] ?? "", /\[OSA: truncated, the planner wrote 600 characters\]$/);
+  assert.match(r.prd.researchPlan.topic, /\[OSA: truncated, the planner wrote 300 characters\]$/);
+  const ev = events.events.find((e) => e.event === "plan_truncated");
+  assert.ok(ev, "a plan_truncated event is emitted");
+  const fields = ev?.data["fields"] as string[];
+  assert.ok(fields.includes("inScope[0]"));
+  assert.ok(fields.includes("researchPlan.topic"));
+});
+
 test("intake retries once with the validation errors quoted, then succeeds", async () => {
   const { call, requests } = scriptedTextCall(['{"tldr": []}', JSON.stringify(samplePrd())]);
   const r = await runIntake(input, deps(call));
   assert.equal(requests.length, 2);
   assert.match(requests[1]?.req.prompt ?? "", /YOUR PREVIOUS REPLY WAS REJECTED/);
   assert.equal(r.prd.researchPlan.topic, "Word counting CLI");
+});
+
+test("intake keeps structural faults as hard errors and retries exactly once", async () => {
+  const cases: Array<[string, unknown]> = [
+    ["missing problem", (() => { const p = { ...samplePrd() }; delete (p as { problem?: string }).problem; return p; })()],
+    ["wrong tldr type", { ...samplePrd(), tldr: 123 }],
+    ["over-long slug", { ...samplePrd(), researchPlan: { ...samplePrd().researchPlan, items: [{ ...samplePrd().researchPlan.items[0], slug: "s".repeat(80) }] } }],
+    ["unknown module", { ...samplePrd(), researchPlan: { ...samplePrd().researchPlan, items: [{ ...samplePrd().researchPlan.items[0], modules: ["not-a-module"] }] } }],
+  ];
+  for (const [label, bad] of cases) {
+    const { call, requests } = scriptedTextCall([JSON.stringify(bad), JSON.stringify(bad)]);
+    await assert.rejects(runIntake(input, deps(call)), (error: unknown) => error instanceof IntakeError, label);
+    assert.equal(requests.length, 2, `${label} should use the one structural retry`);
+  }
 });
 
 test("intake fails loudly (IntakeError) after two bad replies, and on provider failure", async () => {

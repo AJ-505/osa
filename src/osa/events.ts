@@ -52,6 +52,12 @@ export const OSA_EVENT_NAMES = [
   "code_search_engine",
   "http_rate_limited",
   "run_finished",
+  "plan_truncated",
+  "progress_marked",
+  "spec_reused",
+  "assumption_accepted",
+  "assumption_corrected",
+  "build_paused",
 ] as const;
 
 /** A member of {@link OSA_EVENT_NAMES}. */

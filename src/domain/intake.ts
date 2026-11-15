@@ -84,3 +84,102 @@ export type BabyPrd = z.infer<typeof BabyPrdSchema>;
 export function hasRiskyAssumption(prd: Pick<BabyPrd, "assumptions">): boolean {
   return prd.assumptions.some((a) => a.risk === "risky");
 }
+
+/** One free-text plan field that was cut to its schema limit. */
+export interface PlanClamp {
+  readonly field: string;
+  readonly originalLength: number;
+  readonly limit: number;
+}
+
+/** The visible sentinel appended after slicing an over-long plan string; names the planner's original length. */
+export const PLAN_TRUNCATION_MARKER = (n: number): string => " [OSA: truncated, the planner wrote " + String(n) + " characters]";
+
+const PLAN_STRING_LIMITS = { problem: 1500, users: 800 } as const;
+const PLAN_STRING_ARRAY_LIMITS = { tldr: 300, inScope: 400, outOfScope: 400, acceptanceCriteria: 500, constraints: 400 } as const;
+const RESEARCH_PLAN_STRING_LIMITS = { topic: 200, timeRange: 80 } as const;
+const RESEARCH_PLAN_ARRAY_LIMITS = { docsTargets: 120, academicQueries: 200, priorArtQueries: 200 } as const;
+const RESEARCH_ITEM_LIMITS = { title: 120, question: 400 } as const;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Cuts `value` to `limit` with the visible marker (final length ≤ limit) and records a {@link PlanClamp}, if it is an over-long string. */
+function clampString(value: unknown, limit: number, field: string, clamps: PlanClamp[]): unknown {
+  if (typeof value !== "string" || value.length <= limit) return value;
+  const marker = PLAN_TRUNCATION_MARKER(value.length);
+  clamps.push({ field, originalLength: value.length, limit });
+  return value.slice(0, Math.max(0, limit - marker.length)) + marker;
+}
+
+/** Maps `value` (if an array) clamping each string element at `limit`, recording clamps as `base[i]`. Non-array / non-string entries are left as-is. */
+function clampStringArray(value: unknown, limit: number, base: string, clamps: PlanClamp[]): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((el, i) => clampString(el, limit, `${base}[${String(i)}]`, clamps));
+}
+
+/**
+ * Cuts every over-long free-text, length-capped field of a raw plan candidate to its own `BabyPrdSchema`/`ResearchPlanSchema` limit with a
+ * visible marker, returning the rewritten value and a record of what was cut. A value that is absent, not a string, or within its limit is left
+ * exactly as-is for the schema to accept or reject; structural / enumerated / pattern fields (`slug`, `modules`, `scope`, `risk`, `request`) are
+ * never touched. Does not throw on malformed sub-structure: what cannot be safely walked is skipped. Pure -- no I/O, no mutation of `raw`.
+ */
+export function clampOversizePlanStrings(raw: unknown): { value: unknown; clamps: PlanClamp[] } {
+  if (!isPlainObject(raw)) return { value: raw, clamps: [] };
+  const clamps: PlanClamp[] = [];
+  const out: Record<string, unknown> = { ...raw };
+
+  for (const [field, limit] of Object.entries(PLAN_STRING_LIMITS)) {
+    if (field in raw) out[field] = clampString(raw[field], limit, field, clamps);
+  }
+  for (const [field, limit] of Object.entries(PLAN_STRING_ARRAY_LIMITS)) {
+    if (field in raw) out[field] = clampStringArray(raw[field], limit, field, clamps);
+  }
+
+  if (Array.isArray(raw["assumptions"])) {
+    out["assumptions"] = raw["assumptions"].map((a, i) => {
+      if (!isPlainObject(a)) return a;
+      const text = clampString(a["text"], 500, `assumptions[${String(i)}].text`, clamps);
+      // The risk backstop classifies by reading the text, and the cut-off tail was never read: a clamped "safe" assumption cannot be judged safe, so it
+      // is upgraded to "risky" (the person then accepts it at the gate). Upgrade only, never the reverse; "defaulted" and "risky" are left as they are.
+      const upgrade = text !== a["text"] && a["risk"] === "safe";
+      return { ...a, text, ...(upgrade ? { risk: "risky" } : {}) };
+    });
+  }
+  if (Array.isArray(raw["recommendedQuestions"])) {
+    out["recommendedQuestions"] = raw["recommendedQuestions"].map((q, i) =>
+      isPlainObject(q)
+        ? {
+            ...q,
+            question: clampString(q["question"], 300, `recommendedQuestions[${String(i)}].question`, clamps),
+            default: clampString(q["default"], 500, `recommendedQuestions[${String(i)}].default`, clamps),
+          }
+        : q,
+    );
+  }
+
+  const rp = raw["researchPlan"];
+  if (isPlainObject(rp)) {
+    const rpOut: Record<string, unknown> = { ...rp };
+    for (const [field, limit] of Object.entries(RESEARCH_PLAN_STRING_LIMITS)) {
+      if (field in rp) rpOut[field] = clampString(rp[field], limit, `researchPlan.${field}`, clamps);
+    }
+    for (const [field, limit] of Object.entries(RESEARCH_PLAN_ARRAY_LIMITS)) {
+      if (field in rp) rpOut[field] = clampStringArray(rp[field], limit, `researchPlan.${field}`, clamps);
+    }
+    if (Array.isArray(rp["items"])) {
+      rpOut["items"] = rp["items"].map((it, i) => {
+        if (!isPlainObject(it)) return it;
+        const itOut: Record<string, unknown> = { ...it };
+        for (const [field, limit] of Object.entries(RESEARCH_ITEM_LIMITS)) {
+          if (field in it) itOut[field] = clampString(it[field], limit, `researchPlan.items[${String(i)}].${field}`, clamps);
+        }
+        return itOut;
+      });
+    }
+    out["researchPlan"] = rpOut;
+  }
+
+  return { value: out, clamps };
+}
