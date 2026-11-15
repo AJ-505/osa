@@ -813,15 +813,29 @@ test("feature C: osa_spec on a run that already has a complete matching spec reu
   await waitForJobs();
 });
 
-test("an errored build with zero finished phases is not offered for resume: osa_status shows a plain stopped run (no spec_sha256) and osa_build refuses", async () => {
+test("an errored build with NO finished phase (phase 1 itself errored) is offered for resume: its committed work is folded back and kept, phase 1 is redone, and the run finishes", async () => {
   const repoDir = await tempGitRepo();
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
   const base = realDeps(false);
   const model = fakeModel({ prd: samplePrd({ risky: false }) });
   const dispatched: number[] = [];
-  // phase 1's dispatch fails before any phase finishes: D1_RUN_ERRORED with nothing committed to carry on from.
+  let failPhase1 = true;
+  // Phase 1 commits some work and then its dispatch fails (as the real run did): D1_RUN_ERRORED with no phase finished, but work on the branch.
   const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
     dispatched.push(rc.phase);
-    return { ok: false, exitCode: 1, turns: [], halt: null, problems: ["phase 1 dispatch failed"], warnings: [] };
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    if (rc.phase === 1 && failPhase1) {
+      await writeFile(`${repoDir}/partial-phase1.txt`, "partial phase 1 work\n", "utf8");
+      git("add", "-A");
+      git("commit", "-q", "-m", "phase 1 partial work");
+      return { ok: false, exitCode: 1, turns: [], halt: null, problems: ["phase 1 dispatch failed"], warnings: [] };
+    }
+    await writeFile(`${repoDir}/work-phase${String(rc.phase)}.txt`, `phase ${String(rc.phase)} done\n`, "utf8");
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    git("add", "-A");
+    git("commit", "-q", "-m", `phase ${String(rc.phase)} work`);
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
   }) as never;
   const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
 
@@ -836,11 +850,24 @@ test("an errored build with zero finished phases is not offered for resume: osa_
   const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
   assert.ok(!("refusal" in st));
   assert.equal(st.state, "stopped");
-  assert.equal(st.spec_sha256, null, "a build with no finished phase is not offered for resume");
-  assert.doesNotMatch(st.message, /carried on/);
+  assert.equal(st.stage, "build");
+  assert.equal(st.spec_sha256, gate.spec_sha256, "a build whose phase 1 errored is offered for resume with its spec_sha256");
+  assert.match(st.message, /during phase 1/);
+  assert.match(st.message, /no phase had finished/);
+  assert.match(st.message, /calling osa_build/);
 
-  const refused = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
-  assert.ok("refusal" in refused && /No spec is waiting/.test(refused.refusal));
+  failPhase1 = false;
+  dispatched.length = 0;
+  const carried = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in carried) && carried.status === "started", JSON.stringify(carried));
+  assert.match(carried.message, /no phase had finished, so it restarts from phase 1/);
+  await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.errored.json`, "utf8");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1, 2], "phase 1 was redone and phase 2 followed");
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "finished", done.message);
+  assert.equal(await readFile(`${repoDir}/partial-phase1.txt`, "utf8"), "partial phase 1 work\n", "the work phase 1 had committed before it errored was kept, not lost");
 });
 
 test("a build stopped with osa_cancel stays final and is never offered for errored resume: osa_status reports cancelled and osa_build refuses (AC5)", async () => {

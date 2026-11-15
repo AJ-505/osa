@@ -2,9 +2,10 @@
 //
 // When a phase's dispatch fails, the driver returns (it does not throw) with final state `D1_RUN_ERRORED`, and the pipeline records a report with
 // `ok: false`, `stage: "build"` and `build.final_state === "D1_RUN_ERRORED"`, which `launchRunJob` writes to `mcp-result.json`. Such a run is NOT
-// final when at least one phase finished and committed before the error: the finished phases can be kept and the run carried on from the phase after
+// final: the finished phases (if any) are kept and the run is carried on from the phase after
 // the last finished one, through the EXISTING interrupted-build resume mechanism (`resumeBuild` -> `planBuildResume`, item 1n). A run stopped with
-// `osa_cancel` stays final and is never offered, and an errored build with zero finished phases has nothing to carry on from.
+// `osa_cancel` stays final and is never offered. An errored build with zero finished phases (phase 1 itself errored) is resumable too: it restarts from phase 1, and
+// whatever phase 1 had already committed is folded back (soft reset) and kept, not lost.
 //
 // This module is pure: it performs no I/O, reads no files, and never throws. It only classifies the facts the tool layer hands it. The tool layer
 // (`src/mcp/tools/osa.ts`) gathers the facts and, on `resumable: true`, enters the unchanged resume path.
@@ -39,6 +40,5 @@ export function classifyErroredBuild(facts: ErroredBuildFacts): { resumable: tru
     return { resumable: false, reason: "the run did not stop with a phase dispatch error during the build" };
   }
   if (!facts.buildStarted) return { resumable: false, reason: "the build had not begun" };
-  if (facts.lastFinishedPhase < 1) return { resumable: false, reason: "no phase finished before the error, so there is nothing to carry on from" };
   return { resumable: true };
 }

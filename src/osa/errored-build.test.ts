@@ -46,10 +46,14 @@ test("classifyErroredBuild refuses a run whose build had not begun", () => {
   assert.match((r as { reason: string }).reason, /build had not begun/);
 });
 
-test("classifyErroredBuild refuses an errored build with zero finished phases", () => {
-  const r = classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0 });
-  assert.equal(r.resumable, false);
-  assert.match((r as { reason: string }).reason, /nothing to carry on from/);
+test("classifyErroredBuild accepts an errored build with zero finished phases: phase 1 itself errored, and it is redone from the start with whatever it committed kept", () => {
+  assert.deepEqual(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0 }), { resumable: true });
+});
+
+test("a zero-finished errored build is still refused when the build had not begun, or the run did not stop with a dispatch error", () => {
+  assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, buildStarted: false }).resumable, false);
+  assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, finalState: "D3_BUILD_COMPLETE_PRESENT" }).resumable, false);
+  assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, stage: "spec" }).resumable, false);
 });
 
 test("reason precedence: cancelled AND zero finished phases reports the cancelled reason", () => {
