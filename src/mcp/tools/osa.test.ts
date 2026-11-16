@@ -117,14 +117,31 @@ test("a repository that already holds a FINISHED build's BUILD_COMPLETE.md (comm
   assert.ok((await eventNames(repoDir, report.run_id)).includes("stale_build_marker_archived"));
 });
 
-test("a BUILD_COMPLETE.md that is NOT committed is still a halt for a human: the build does not start and the file is untouched", async () => {
+test("a BUILD_COMPLETE.md that is NOT committed is still a halt for a human: nothing is dispatched and the file is untouched; the stopped run is offered for carrying on, and once the person removes the file, it builds from phase 1 on the same approved spec", async () => {
   const repoDir = await tempGitRepo();
   await writeFile(`${repoDir}/BUILD_COMPLETE.md`, "# not committed\n", "utf8");
-  const done = await runWholeFlow(repoDir);
+  const deps = withFakeBuild(realDeps(false), repoDir);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  await waitForJobs();
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.equal(st.state, "stopped", st.message);
+  assert.match(st.message, /did not start/);
+  assert.match(st.message, /already exists at the target repository root/);
+  assert.match(st.message, /calling osa_build/);
+  assert.equal(st.spec_sha256, gate.spec_sha256, "offered for carrying on with its approved spec");
+  assert.equal(await readFile(`${repoDir}/BUILD_COMPLETE.md`, "utf8"), "# not committed\n", "an uncommitted marker is never touched");
+
+  await rm(`${repoDir}/BUILD_COMPLETE.md`);
+  const carried = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in carried) && carried.status === "started", JSON.stringify(carried));
+  await waitForJobs();
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
   assert.ok(!("refusal" in done));
-  assert.equal(done.state, "stopped", done.message);
-  assert.match(done.message, /already exists at the target repository root/);
-  assert.equal(await readFile(`${repoDir}/BUILD_COMPLETE.md`, "utf8"), "# not committed\n");
+  assert.equal(done.state, "finished", done.message);
 });
 
 test("osa_spec runs research and spec in the background and stops at the gate: osa_status shows awaiting_confirmation with the TL;DR, a spec hash and the risky assumptions; no build has started", async () => {

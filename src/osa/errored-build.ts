@@ -14,6 +14,9 @@
 /** The driver's final-state id for a run a phase dispatch error stopped (`src/domain/driver.ts`, `src/dispatch/driver-state.ts`), matching the value the pipeline records in `report.build.final_state`. */
 export const ERRORED_FINAL_STATE = "D1_RUN_ERRORED";
 
+/** The driver's final-state id for a run that halted before it dispatched any phase (`src/dispatch/driver-loop.ts`, the start-coherence halt). */
+export const NOT_STARTED_FINAL_STATE = "D0_NOT_STARTED";
+
 /** The already-read run facts the tool layer gathers; this module performs no I/O of its own. */
 export interface ErroredBuildFacts {
   /** The result file's `cancelled` flag: a run stopped with osa_cancel stays final. */
@@ -42,6 +45,9 @@ export interface ErroredBuildFacts {
 export function classifyErroredBuild(facts: ErroredBuildFacts): { resumable: true } | { resumable: false; reason: string } {
   if (facts.cancelled) return { resumable: false, reason: "the run was cancelled, so it stays final" };
   if (facts.reportOk === true) return { resumable: false, reason: "the run finished successfully" };
+  // A driver that halted before dispatching anything (a completion marker already at the repository root, for example) did no work at all:
+  // once what stopped it is out of the way, the build starts from phase 1 on the spec the person approved.
+  if (facts.finalState === NOT_STARTED_FINAL_STATE && facts.stage === "build" && facts.lastFinishedPhase === 0) return { resumable: true };
   const dispatchError = facts.finalState === ERRORED_FINAL_STATE && facts.stage === "build";
   const thrownError = facts.thrownError && facts.stage === null && facts.finalState === null;
   if (!dispatchError && !thrownError) {

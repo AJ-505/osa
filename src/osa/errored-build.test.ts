@@ -77,3 +77,11 @@ test("reason precedence: cancelled AND zero finished phases reports the cancelle
   assert.equal(r.resumable, false);
   assert.match((r as { reason: string }).reason, /cancelled/);
 });
+
+test("a build that halted before dispatching anything (D0_NOT_STARTED, no phase finished) is resumable even though no build_started event exists", () => {
+  const NOT_STARTED: ErroredBuildFacts = { ...RESUMABLE, finalState: "D0_NOT_STARTED", reportOk: false, stage: "build", buildStarted: false, lastFinishedPhase: 0 };
+  assert.equal(classifyErroredBuild(NOT_STARTED).resumable, true);
+  assert.equal(classifyErroredBuild({ ...NOT_STARTED, cancelled: true }).resumable, false, "a cancelled run stays final");
+  assert.equal(classifyErroredBuild({ ...NOT_STARTED, lastFinishedPhase: 1 }).resumable, false, "D0 after a finished phase is not a start halt");
+  assert.equal(classifyErroredBuild({ ...NOT_STARTED, stage: "spec" }).resumable, false, "only a halt of the build stage counts");
+});

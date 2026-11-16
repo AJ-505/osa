@@ -892,16 +892,6 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   // A build carried on after an interruption keeps the context the finished phases already handed on; only a new build starts it.
   const buildResume = opts.resumeBuild === true ? await planBuildResume({ repoDir: opts.repoDir, runId, specPath: carried.spec.specPath, totalPhases: carried.spec.totalPhases }) : null;
   if (buildResume === null) {
-    // A finished build's completion marker, already committed, would stop the driver before phase 1: it is moved aside (kept in docs/previous-builds).
-    try {
-      const marker = await archiveStaleBuildMarker({ repoDir: opts.repoDir, markerRel: "BUILD_COMPLETE.md", runId });
-      if (marker.kind === "archived") {
-        await events.emit("stale_build_marker_archived", { from: marker.from, to: marker.to });
-        warnings.push(`An earlier build had left "${marker.from}" in the repository; it was moved to "${marker.to}" (and committed) so this build could start.`);
-      }
-    } catch (err) {
-      warnings.push(`An earlier build's completion marker could not be moved aside (${err instanceof Error ? err.message : String(err)}); the build may stop at the start.`);
-    }
     try {
       const firstQuery = `${outcome.prd.tldr.join(" ")} ${await readFile(specAbs, "utf8")}`;
       await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)) + assumptionCorrectionBlock(opts.assumptionCorrections), "utf8");
@@ -959,6 +949,20 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
         ? `The build was carried on after it had finished all ${String(carried.spec.totalPhases)} phases: only the final check and the summary were still to do.`
         : `The build was carried on from phase ${String(buildResume.startingPhase)}: phases 1 to ${String(buildResume.lastFinishedPhase)} were already finished and kept.${buildResume.foldedCommits > 0 ? ` ${String(buildResume.foldedCommits)} commit(s) from the interrupted attempt were folded back into the working tree so the reviewer still sees that work.` : ""}`,
     );
+  }
+
+  // A finished build's completion marker, already committed, would stop the driver before phase 1: before the first phase is dispatched (a new build, or one
+  // carried on with no phase finished) it is moved aside and kept in docs/previous-builds. Once any phase has finished, a marker is not a leftover.
+  if (buildResume === null || (buildResume.kind === "drive" && buildResume.lastFinishedPhase === 0)) {
+    try {
+      const marker = await archiveStaleBuildMarker({ repoDir: opts.repoDir, markerRel: "BUILD_COMPLETE.md", runId });
+      if (marker.kind === "archived") {
+        await events.emit("stale_build_marker_archived", { from: marker.from, to: marker.to });
+        warnings.push(`An earlier build had left "${marker.from}" in the repository; it was moved to "${marker.to}" (and committed) so this build could start.`);
+      }
+    } catch (err) {
+      warnings.push(`An earlier build's completion marker could not be moved aside (${err instanceof Error ? err.message : String(err)}); the build may stop at the start.`);
+    }
   }
 
   const driveConfig = DriveConfig.parse({

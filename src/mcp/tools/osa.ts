@@ -25,7 +25,7 @@ import type { ResumeState } from "../../osa/resume-state.ts";
 import { SpecGateRecord, buildSpecManifest, changedApprovedSpecFiles, specGateRecordPath } from "../../osa/spec-gate.ts";
 import { sha256File, sha256String } from "../../util/hash.ts";
 import { isReusableSpec } from "../../osa/progress.ts";
-import { classifyErroredBuild } from "../../osa/errored-build.ts";
+import { NOT_STARTED_FINAL_STATE, classifyErroredBuild } from "../../osa/errored-build.ts";
 import { resolveAssumptions } from "../../osa/assumptions.ts";
 import { PrdLockRecord, prdLockRecordPath } from "../../osa/lock.ts";
 import { buildFreshnessWarning } from "../../verify/build-stamp.ts";
@@ -926,6 +926,11 @@ async function runStatusWithoutSeats(input: StatusInput): Promise<Omit<StatusOut
   if (erroredBuild !== null && result !== null) {
     const saved = await readResumeState(input.repo_dir, runId);
     const total = saved?.spec.totalPhases ?? erroredBuild.lastFinished;
+    const notStarted = (result.report as Partial<OsaRunReport> | null)?.build?.final_state === NOT_STARTED_FINAL_STATE;
+    if (notStarted) {
+      const why = ((result.report as Partial<OsaRunReport> | null)?.problems ?? [])[0] ?? "the build driver stopped before it began";
+      return { run_id: runId, state: "stopped", stage: "build", message: `The build did not start: no phase was dispatched, so nothing was built (${why}) Once that is dealt with, it can be carried on from phase 1 with the person's go-ahead by calling osa_build with decision "lock" and the spec_sha256 below.`, recent_events: recent, report: result.report, summary_markdown: null, tldr: null, spec_sha256: erroredBuild.specSha256, risky_assumptions: [], defaulted_assumptions: [] };
+    }
     return { run_id: runId, state: "stopped", stage: "build", message: `${erroredBuild.lastFinished === 0 ? `The build stopped with an error during phase 1 (no phase had finished, ${String(total)} planned)` : `The build stopped with an error after phase ${String(erroredBuild.lastFinished)} of ${String(total)}`}${result.report === null && result.error !== null ? ` (${result.error})` : ""}; it can be carried on with the person's go-ahead by calling osa_build with decision "lock" and the spec_sha256 below. ${erroredBuild.lastFinished === 0 ? "Whatever phase 1 had already committed is folded back and kept, and phase 1 is redone on top of it." : "Finished phases are kept and the errored phase is folded back and redone."}`, recent_events: recent, report: result.report, summary_markdown: null, tldr: null, spec_sha256: erroredBuild.specSha256, risky_assumptions: [], defaulted_assumptions: [] };
   }
   const pausedBuild = await pausedResumableBuild(input.repo_dir, runId);
