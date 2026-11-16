@@ -90,6 +90,43 @@ function withFakeBuild(deps: OsaToolDeps, repoDir: string): OsaToolDeps {
   return { ...deps, pipeline: { ...(deps.pipeline ?? {}), drive: { runDispatchFn } } };
 }
 
+async function runWholeFlow(repoDir: string): Promise<Awaited<ReturnType<typeof osaRunStatus>>> {
+  const deps = withFakeBuild(realDeps(false), repoDir);
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const st = await awaitingGate(repoDir, plan.run_id);
+  await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: st.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false });
+  await waitForJobs();
+  return osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+}
+
+test("a repository that already holds a FINISHED build's BUILD_COMPLETE.md (committed) can take a new build: the marker is moved aside to docs/previous-builds, committed, the new build runs, and the person is told", async () => {
+  const repoDir = await tempGitRepo();
+  await writeFile(`${repoDir}/BUILD_COMPLETE.md`, "# the earlier build\n", "utf8");
+  execFileSync("git", ["add", "-A"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-q", "-m", "an earlier build finished"], { cwd: repoDir });
+  const done = await runWholeFlow(repoDir);
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "finished", done.message);
+  const report = done.report as OsaRunReport;
+  assert.equal(report.ok, true, JSON.stringify(report.problems));
+  assert.match(report.warnings.join("\n"), /moved to "docs\/previous-builds\/BUILD_COMPLETE\.before-run-/);
+  const archived = (await readdir(`${repoDir}/docs/previous-builds`))[0] ?? "";
+  assert.equal(await readFile(`${repoDir}/docs/previous-builds/${archived}`, "utf8"), "# the earlier build\n", "the earlier build's record is kept, whole");
+  assert.equal(await readFile(`${repoDir}/BUILD_COMPLETE.md`, "utf8"), "x\n", "the new build wrote its own marker");
+  assert.ok((await eventNames(repoDir, report.run_id)).includes("stale_build_marker_archived"));
+});
+
+test("a BUILD_COMPLETE.md that is NOT committed is still a halt for a human: the build does not start and the file is untouched", async () => {
+  const repoDir = await tempGitRepo();
+  await writeFile(`${repoDir}/BUILD_COMPLETE.md`, "# not committed\n", "utf8");
+  const done = await runWholeFlow(repoDir);
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "stopped", done.message);
+  assert.match(done.message, /already exists at the target repository root/);
+  assert.equal(await readFile(`${repoDir}/BUILD_COMPLETE.md`, "utf8"), "# not committed\n");
+});
+
 test("osa_spec runs research and spec in the background and stops at the gate: osa_status shows awaiting_confirmation with the TL;DR, a spec hash and the risky assumptions; no build has started", async () => {
   const repoDir = await tempGitRepo();
   const deps = realDeps();

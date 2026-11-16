@@ -34,6 +34,7 @@ import type { NudgeIO } from "./terminal.ts";
 import { writeSpecGate, verifyApprovedSpecIntact, verifySpecGate } from "./spec-gate.ts";
 import type { SpecGateRecord } from "./spec-gate.ts";
 import { planBuildResume } from "./build-resume.ts";
+import { archiveStaleBuildMarker } from "./stale-marker.ts";
 import { readResumeState, writeResumeState } from "./resume-state.ts";
 import type { ResumeState } from "./resume-state.ts";
 import { buildApprovalTldr } from "./tldr.ts";
@@ -891,6 +892,16 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   // A build carried on after an interruption keeps the context the finished phases already handed on; only a new build starts it.
   const buildResume = opts.resumeBuild === true ? await planBuildResume({ repoDir: opts.repoDir, runId, specPath: carried.spec.specPath, totalPhases: carried.spec.totalPhases }) : null;
   if (buildResume === null) {
+    // A finished build's completion marker, already committed, would stop the driver before phase 1: it is moved aside (kept in docs/previous-builds).
+    try {
+      const marker = await archiveStaleBuildMarker({ repoDir: opts.repoDir, markerRel: "BUILD_COMPLETE.md", runId });
+      if (marker.kind === "archived") {
+        await events.emit("stale_build_marker_archived", { from: marker.from, to: marker.to });
+        warnings.push(`An earlier build had left "${marker.from}" in the repository; it was moved to "${marker.to}" (and committed) so this build could start.`);
+      }
+    } catch (err) {
+      warnings.push(`An earlier build's completion marker could not be moved aside (${err instanceof Error ? err.message : String(err)}); the build may stop at the start.`);
+    }
     try {
       const firstQuery = `${outcome.prd.tldr.join(" ")} ${await readFile(specAbs, "utf8")}`;
       await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)) + assumptionCorrectionBlock(opts.assumptionCorrections), "utf8");
