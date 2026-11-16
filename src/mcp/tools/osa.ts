@@ -574,7 +574,7 @@ async function erroredResumableBuild(repoDir: string, runId: string): Promise<{ 
   if (result === null) return null;
   const report = result.report as Partial<OsaRunReport> | null;
   const lastFinished = await lastFinishedPhase(repoDir, runId);
-  const verdict = classifyErroredBuild({ cancelled: result.cancelled, reportOk: report?.ok ?? null, stage: report?.stage ?? null, finalState: report?.build?.final_state ?? null, buildStarted: (await readEventNames(repoDir, runId)).includes("build_started"), lastFinishedPhase: lastFinished });
+  const verdict = classifyErroredBuild({ cancelled: result.cancelled, reportOk: report?.ok ?? null, stage: report?.stage ?? null, finalState: report?.build?.final_state ?? null, thrownError: result.report === null && result.error !== null, buildStarted: (await readEventNames(repoDir, runId)).includes("build_started"), lastFinishedPhase: lastFinished });
   if (!verdict.resumable) return null;
   const record = await readJson(specGateRecordPath(repoDir, runId), SpecGateRecord);
   if (record === null || (await readResumeState(repoDir, runId)) === null) return null;
@@ -926,7 +926,7 @@ async function runStatusWithoutSeats(input: StatusInput): Promise<Omit<StatusOut
   if (erroredBuild !== null && result !== null) {
     const saved = await readResumeState(input.repo_dir, runId);
     const total = saved?.spec.totalPhases ?? erroredBuild.lastFinished;
-    return { run_id: runId, state: "stopped", stage: "build", message: `${erroredBuild.lastFinished === 0 ? `The build stopped with an error during phase 1 (no phase had finished, ${String(total)} planned)` : `The build stopped with an error after phase ${String(erroredBuild.lastFinished)} of ${String(total)}`}; it can be carried on with the person's go-ahead by calling osa_build with decision "lock" and the spec_sha256 below. ${erroredBuild.lastFinished === 0 ? "Whatever phase 1 had already committed is folded back and kept, and phase 1 is redone on top of it." : "Finished phases are kept and the errored phase is folded back and redone."}`, recent_events: recent, report: result.report, summary_markdown: null, tldr: null, spec_sha256: erroredBuild.specSha256, risky_assumptions: [], defaulted_assumptions: [] };
+    return { run_id: runId, state: "stopped", stage: "build", message: `${erroredBuild.lastFinished === 0 ? `The build stopped with an error during phase 1 (no phase had finished, ${String(total)} planned)` : `The build stopped with an error after phase ${String(erroredBuild.lastFinished)} of ${String(total)}`}${result.report === null && result.error !== null ? ` (${result.error})` : ""}; it can be carried on with the person's go-ahead by calling osa_build with decision "lock" and the spec_sha256 below. ${erroredBuild.lastFinished === 0 ? "Whatever phase 1 had already committed is folded back and kept, and phase 1 is redone on top of it." : "Finished phases are kept and the errored phase is folded back and redone."}`, recent_events: recent, report: result.report, summary_markdown: null, tldr: null, spec_sha256: erroredBuild.specSha256, risky_assumptions: [], defaulted_assumptions: [] };
   }
   const pausedBuild = await pausedResumableBuild(input.repo_dir, runId);
   if (pausedBuild !== null && result !== null) {

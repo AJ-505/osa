@@ -3,7 +3,8 @@
 // When a phase's dispatch fails, the driver returns (it does not throw) with final state `D1_RUN_ERRORED`, and the pipeline records a report with
 // `ok: false`, `stage: "build"` and `build.final_state === "D1_RUN_ERRORED"`, which `launchRunJob` writes to `mcp-result.json`. Such a run is NOT
 // final: the finished phases (if any) are kept and the run is carried on from the phase after
-// the last finished one, through the EXISTING interrupted-build resume mechanism (`resumeBuild` -> `planBuildResume`, item 1n). A run stopped with
+// the last finished one, through the EXISTING interrupted-build resume mechanism (`resumeBuild` -> `planBuildResume`, item 1n). An error the pipeline
+// THROWS during the build (its result file holds the error and no report) is treated the same way once the build had begun. A run stopped with
 // `osa_cancel` stays final and is never offered. An errored build with zero finished phases (phase 1 itself errored) is resumable too: it restarts from phase 1, and
 // whatever phase 1 had already committed is folded back (soft reset) and kept, not lost.
 //
@@ -23,6 +24,11 @@ export interface ErroredBuildFacts {
   readonly stage: string | null;
   /** The report's `build.final_state` (null when there is no build report). */
   readonly finalState: string | null;
+  /**
+   * Whether the pipeline THREW during the run: its result file holds an error message and no report (an AC3 artifacts_read refusal, for example, ends a
+   * run this way, with no `build.final_state` at all). Such a run is resumable only when the build had begun, exactly as a dispatch error is.
+   */
+  readonly thrownError: boolean;
   /** Whether the run recorded a `build_started` event (the build had begun). */
   readonly buildStarted: boolean;
   /** The last phase whose closing pass ran ok, counted from 1 without a gap; 0 when none did. */
@@ -36,8 +42,10 @@ export interface ErroredBuildFacts {
 export function classifyErroredBuild(facts: ErroredBuildFacts): { resumable: true } | { resumable: false; reason: string } {
   if (facts.cancelled) return { resumable: false, reason: "the run was cancelled, so it stays final" };
   if (facts.reportOk === true) return { resumable: false, reason: "the run finished successfully" };
-  if (facts.finalState !== ERRORED_FINAL_STATE || facts.stage !== "build") {
-    return { resumable: false, reason: "the run did not stop with a phase dispatch error during the build" };
+  const dispatchError = facts.finalState === ERRORED_FINAL_STATE && facts.stage === "build";
+  const thrownError = facts.thrownError && facts.stage === null && facts.finalState === null;
+  if (!dispatchError && !thrownError) {
+    return { resumable: false, reason: "the run did not stop with a phase dispatch error during the build, nor an error thrown during it" };
   }
   if (!facts.buildStarted) return { resumable: false, reason: "the build had not begun" };
   return { resumable: true };

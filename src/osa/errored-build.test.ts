@@ -8,6 +8,7 @@ const RESUMABLE: ErroredBuildFacts = {
   reportOk: false,
   stage: "build",
   finalState: ERRORED_FINAL_STATE,
+  thrownError: false,
   buildStarted: true,
   lastFinishedPhase: 2,
 };
@@ -54,6 +55,21 @@ test("a zero-finished errored build is still refused when the build had not begu
   assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, buildStarted: false }).resumable, false);
   assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, finalState: "D3_BUILD_COMPLETE_PRESENT" }).resumable, false);
   assert.equal(classifyErroredBuild({ ...RESUMABLE, lastFinishedPhase: 0, stage: "spec" }).resumable, false);
+});
+
+/** The facts of a run the pipeline threw on (AC3 artifacts_read refusal): an error message, no report, so no stage or final state. */
+const THROWN: ErroredBuildFacts = { ...RESUMABLE, stage: null, finalState: null, reportOk: null, thrownError: true };
+
+test("classifyErroredBuild accepts an error thrown during the build after a phase finished, with or without finished phases", () => {
+  assert.deepEqual(classifyErroredBuild(THROWN), { resumable: true });
+  assert.deepEqual(classifyErroredBuild({ ...THROWN, lastFinishedPhase: 0 }), { resumable: true });
+});
+
+test("a thrown error is refused when it is cancelled, when the build had not begun, or when the facts carry a report that is not a dispatch error", () => {
+  assert.equal(classifyErroredBuild({ ...THROWN, cancelled: true }).resumable, false);
+  assert.equal(classifyErroredBuild({ ...THROWN, buildStarted: false }).resumable, false, "a spec-stage throw is not a build error");
+  assert.equal(classifyErroredBuild({ ...THROWN, thrownError: false }).resumable, false, "no error and no report is not an errored run");
+  assert.equal(classifyErroredBuild({ ...THROWN, stage: "spec" }).resumable, false);
 });
 
 test("reason precedence: cancelled AND zero finished phases reports the cancelled reason", () => {

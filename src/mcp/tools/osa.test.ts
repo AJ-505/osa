@@ -813,6 +813,84 @@ test("feature C: osa_spec on a run that already has a complete matching spec reu
   await waitForJobs();
 });
 
+test("a build the pipeline THROWS on during phase 2 (no report, an error message; the AC3 artifacts_read refusal ends a run this way) with phase 1 finished is offered for resume: partial phase 2 work is folded back and kept, phase 2 is redone, and the run finishes", async () => {
+  const repoDir = await tempGitRepo();
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const dispatched: number[] = [];
+  let throwInPhase2 = true;
+  const runDispatchFn = (async (rc: { spec_path: string; phase: number; is_final_phase: boolean }) => {
+    dispatched.push(rc.phase);
+    const dir = rc.spec_path.slice(0, rc.spec_path.lastIndexOf("/") + 1);
+    await mkdir(`${repoDir}/${dir}`, { recursive: true });
+    if (rc.phase === 2 && throwInPhase2) {
+      await writeFile(`${repoDir}/partial-phase2.txt`, "partial phase 2 work\n", "utf8");
+      git("add", "-A");
+      git("commit", "-q", "-m", "phase 2 partial work");
+      throw new Error("This turn's reconciled artifacts_read never references 1 required loopr artifact path(s)");
+    }
+    await writeFile(`${repoDir}/work-phase${String(rc.phase)}.txt`, `phase ${String(rc.phase)} done\n`, "utf8");
+    await writeFile(rc.is_final_phase ? `${repoDir}/BUILD_COMPLETE.md` : `${repoDir}/${dir}PHASE_${String(rc.phase + 1)}_SPEC.md`, "x\n", "utf8");
+    git("add", "-A");
+    git("commit", "-q", "-m", `phase ${String(rc.phase)} work`);
+    return { ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] };
+  }) as never;
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
+
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  await startOsaSpec({ repo_dir: repoDir, run_id: plan.run_id, plan_sha256: plan.plan_sha256, decision: "go" }, deps);
+  const gate = await awaitingGate(repoDir, plan.run_id);
+  const approved = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in approved) && approved.status === "started");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [1, 2]);
+
+  // A thrown error leaves a result with an error message and NO report.
+  const result = JSON.parse(await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.json`, "utf8")) as { cancelled: boolean; report: unknown; error: string | null };
+  assert.equal(result.cancelled, false);
+  assert.equal(result.report, null);
+  assert.match(result.error ?? "", /artifacts_read never references/);
+
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.equal(st.state, "stopped");
+  assert.equal(st.stage, "build");
+  assert.equal(st.spec_sha256, gate.spec_sha256, "a build that threw after phase 1 is offered for resume with its spec_sha256");
+  assert.match(st.message, /stopped with an error after phase 1 of 2/);
+  assert.match(st.message, /artifacts_read never references/, "the thrown error is shown, since there is no report to carry it");
+  assert.match(st.message, /calling osa_build/);
+
+  throwInPhase2 = false;
+  dispatched.length = 0;
+  const carried = await startOsaBuild({ repo_dir: repoDir, run_id: plan.run_id, spec_sha256: gate.spec_sha256 as string, decision: "lock", accept_risky_assumptions: false }, deps);
+  assert.ok(!("refusal" in carried) && carried.status === "started", JSON.stringify(carried));
+  assert.match(carried.message, /phases 1 to 1 had finished and are kept/);
+  await readFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.errored.json`, "utf8");
+  await waitForJobs();
+  assert.deepEqual(dispatched, [2], "phase 1 was not built again; only phase 2 was redone");
+  const done = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in done));
+  assert.equal(done.state, "finished", done.message);
+  assert.equal(await readFile(`${repoDir}/work-phase1.txt`, "utf8"), "phase 1 done\n");
+  assert.equal(await readFile(`${repoDir}/partial-phase2.txt`, "utf8"), "partial phase 2 work\n", "the work phase 2 had committed before the throw was kept");
+});
+
+test("a spec-stage failure that threw (no build begun) is NOT offered for resume as an errored build", async () => {
+  const repoDir = await tempGitRepo();
+  const base = realDeps(false);
+  const model = fakeModel({ prd: samplePrd({ risky: false }) });
+  const runDispatchFn = (async () => ({ ok: true, exitCode: 0, turns: [], halt: null, problems: [], warnings: [] })) as never;
+  const deps: OsaToolDeps = { pipeline: { ...(base.pipeline ?? {}), textCall: model.call, drive: { runDispatchFn } } };
+  const plan = await planOsaRun({ repo_dir: repoDir, prompt: "make a word counter", files: [], answers: {} }, deps);
+  // The result of a run that threw before any build: an error, no report, no build_started event.
+  await mkdir(`${repoDir}/.osa/runs/${plan.run_id}`, { recursive: true });
+  await writeFile(`${repoDir}/.osa/runs/${plan.run_id}/mcp-result.json`, JSON.stringify({ finished_at: new Date().toISOString(), report: null, error: "research blew up", cancelled: false }) + "\n", "utf8");
+  const st = await osaRunStatus({ repo_dir: repoDir, run_id: plan.run_id });
+  assert.ok(!("refusal" in st));
+  assert.equal(st.spec_sha256, null, "no resume is offered for a run whose build never began");
+});
+
 test("an errored build with NO finished phase (phase 1 itself errored) is offered for resume: its committed work is folded back and kept, phase 1 is redone, and the run finishes", async () => {
   const repoDir = await tempGitRepo();
   const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
