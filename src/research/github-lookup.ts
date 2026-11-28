@@ -10,7 +10,7 @@ import type { TextCall } from "../ports/text-provider.ts";
 import { loggingHttp } from "./http-events.ts";
 import { UNTRUSTED_RULES, screenUntrusted, wrapUntrusted } from "../osa/untrusted.ts";
 import type { EventSink } from "../osa/events.ts";
-import { getFile, getReadme, listRoot, pickKeyFiles, searchRepos } from "./net/github.ts";
+import { getFile, getReadme, getRepo, listRoot, pickKeyFiles, repoRefOf, searchRepos } from "./net/github.ts";
 import type { RepoHit } from "./net/github.ts";
 import type { HttpDeps } from "./net/http.ts";
 
@@ -58,6 +58,18 @@ export function simplifyQuery(query: string, max = 3): string {
     .join(" ");
 }
 
+/**
+ * A search whose best hit has fewer stars than this is treated as weak and is also tried in simplified form. Found live: a
+ * four-word query ("ponytail claude code skill") returned three near-empty repositories (13 stars at best), so the old
+ * zero-results-only retry never ran, while its simplified form ("ponytail claude code") ranks the 200k-star project first.
+ */
+export const WEAK_RESULT_STARS = 25;
+
+/** True when a search returned nothing or only weak hits (best below {@link WEAK_RESULT_STARS} stars). Pure. */
+export function isWeakResult(hits: readonly RepoHit[]): boolean {
+  return hits.every((h) => h.stars < WEAK_RESULT_STARS);
+}
+
 /** Builds the summary prompt. Pure. */
 export function buildPriorArtPrompt(prdBrief: string, repos: readonly PriorArtRepo[]): string {
   const blocks = repos.map((r) =>
@@ -88,24 +100,56 @@ export function buildPriorArtPrompt(prdBrief: string, repos: readonly PriorArtRe
 export async function runGithubLookup(opts: GithubLookupOptions): Promise<PriorArtResult> {
   const env = opts.env ?? process.env;
   const token = env["OSA_GITHUB_TOKEN"] ?? env["GITHUB_TOKEN"];
-  const gh = token !== undefined && token !== "" ? { token } : {};
+  let gh: { token?: string } = token !== undefined && token !== "" ? { token } : {};
   const maxRepos = opts.maxRepos ?? 3;
   const problems: string[] = [];
   const notes: string[] = [];
+  // A rejected token (HTTP 401) is dropped for the rest of the lookup and the calls are made unauthenticated, instead of
+  // every search failing and the report saying "no repositories matched". Found live: an expired OSA_GITHUB_TOKEN made a
+  // whole run's prior art read as "none found".
+  let tokenRejected = false;
+  const rejected = (problem: string | null): boolean => problem !== null && /HTTP 401\b/.test(problem) && gh.token !== undefined;
+  const dropToken = (): void => {
+    if (tokenRejected) return;
+    tokenRejected = true;
+    gh = {};
+    notes.push("The GitHub token (OSA_GITHUB_TOKEN or GITHUB_TOKEN) was rejected (HTTP 401 Bad credentials), so the lookup continued unauthenticated with the lower limits. Replace or unset the token.");
+  };
 
   const lh = loggingHttp(opts.http, opts.events);
   const seen = new Map<string, RepoHit>();
   for (const q of opts.queries) {
+    const ref = repoRefOf(q);
+    if (ref !== null) {
+      let d = await getRepo(ref, gh, lh.http);
+      if (rejected(d.problem)) {
+        dropToken();
+        d = await getRepo(ref, gh, lh.http);
+      }
+      // A phrase that merely looks like owner/repo ("client/server") is not a repository: on 404 it is searched as usual.
+      if (d.problem === null || !/HTTP 404\b/.test(d.problem)) {
+        if (d.problem !== null) problems.push(`repository "${ref}": ${d.problem}`);
+        for (const hit of d.records) if (!seen.has(hit.fullName)) seen.set(hit.fullName, hit);
+        continue;
+      }
+    }
     let r = await searchRepos(q, gh, 5, lh.http);
-    if (r.problem === null && r.records.length === 0) {
+    if (rejected(r.problem)) {
+      dropToken();
+      r = await searchRepos(q, gh, 5, lh.http);
+    }
+    const records = [...r.records];
+    if (r.problem === null && isWeakResult(records)) {
       const simpler = simplifyQuery(q);
       if (simpler !== "" && simpler !== q.toLowerCase().trim()) {
-        r = await searchRepos(simpler, gh, 5, lh.http);
-        notes.push(`No repositories matched "${q}"; retried as "${simpler}".`);
+        const r2 = await searchRepos(simpler, gh, 5, lh.http);
+        records.push(...r2.records);
+        if (r2.problem !== null) problems.push(`search "${simpler}": ${r2.problem}`);
+        notes.push(r.records.length === 0 ? `No repositories matched "${q}"; retried as "${simpler}".` : `Only weak matches for "${q}"; also tried "${simpler}".`);
       }
     }
     if (r.problem !== null) problems.push(`search "${q}": ${r.problem}`);
-    for (const hit of r.records) if (!seen.has(hit.fullName)) seen.set(hit.fullName, hit);
+    for (const hit of records) if (!seen.has(hit.fullName)) seen.set(hit.fullName, hit);
   }
   const chosen = [...seen.values()].sort((a, b) => b.stars - a.stars).slice(0, maxRepos);
 
@@ -130,7 +174,9 @@ export async function runGithubLookup(opts: GithubLookupOptions): Promise<PriorA
         ? "No prior-art queries were planned."
         : limited
           ? "GitHub rate limit reached, so no prior art was looked up (unauthenticated GitHub allows 60 requests an hour and 10 searches a minute); set GITHUB_TOKEN to raise the limits. This is 'none found', not a failure."
-          : "No public repositories matched the prior-art queries.",
+          : problems.length > 0
+            ? "The GitHub lookup failed (see problems), so no prior art was looked up. This is a failure, not 'none found'."
+            : "No public repositories matched the prior-art queries.",
     );
   } else if (opts.summariser === undefined) {
     notes.push("No summariser was provided; the raw repository list is reported without a pattern summary.");
@@ -150,7 +196,8 @@ export async function runGithubLookup(opts: GithubLookupOptions): Promise<PriorA
     queries: opts.queries.length,
     reposFound: seen.size,
     reposInspected: repos.length,
-    authenticated: token !== undefined && token !== "",
+    authenticated: gh.token !== undefined,
+    tokenRejected,
     summarised: summary !== null,
     problems,
   });
