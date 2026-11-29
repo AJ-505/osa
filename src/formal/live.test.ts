@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { processChecker } from "./checker.ts";
 import { checkModelDir } from "./check-dir.ts";
+import { lf } from "./manifest.ts";
 import { smokeTest } from "./smoke.ts";
 
 const tlaTsDir = process.env["OSA_TLA_TS_DIR"] ?? "";
@@ -27,7 +28,7 @@ test("live: the booking example passes and its broken copy is caught", { skip },
 test("live: the booking design without the re-check gives the failing sequence", { skip }, async () => {
   const dir = await mkdtemp(`${tmpdir()}/osa-formal-live-`);
   await cp(example, dir, { recursive: true });
-  const tla = await readFile(`${dir}/Booking.tla`, "utf8");
+  const tla = lf(await readFile(`${dir}/Booking.tla`, "utf8"));
   await writeFile(`${dir}/Booking.tla`, tla.replace("           /\\ Free(target[p])\n", ""));
   const report = await checkModelDir(checker(), dir);
   assert.equal(report.ok, false);
@@ -38,7 +39,7 @@ test("live: the booking design without the re-check gives the failing sequence",
 test("live: a rule that is always true is caught by the broken copy", { skip }, async () => {
   const dir = await mkdtemp(`${tmpdir()}/osa-formal-live-`);
   await cp(example, dir, { recursive: true });
-  const tla = await readFile(`${dir}/Booking.tla`, "utf8");
+  const tla = lf(await readFile(`${dir}/Booking.tla`, "utf8"));
   await writeFile(`${dir}/Booking.tla`, tla.replace("NoDoubleBooking ==", "NoDoubleBooking == TRUE \\/"));
   const report = await checkModelDir(checker(), dir);
   assert.equal(report.ok, false);
@@ -63,7 +64,7 @@ test("live: a model cannot read files", { skip }, async () => {
 });
 
 test("live: the rule text is found with the definitions it uses, so a change to a helper is seen", { skip }, async () => {
-  const tla = await readFile(`${example}/Booking.tla`, "utf8");
+  const tla = lf(await readFile(`${example}/Booking.tla`, "utf8"));
   const base = { main: "Booking", modules: { Booking: tla }, cfg: "" };
   const before = await checker().definitions(base, ["NoDoubleBooking", "Nope"]);
   assert.ok(before.kind === "definitions", JSON.stringify(before));
