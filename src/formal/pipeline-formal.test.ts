@@ -12,7 +12,7 @@ import type { TextCall } from "../ports/text-provider.ts";
 import { MemoryEventSink } from "../osa/events.ts";
 import { fakeModel, researchFetch, tempGitRepo } from "../osa/fixtures.test.ts";
 import type { LockIO } from "../osa/lock.ts";
-import { runOsaCommand } from "../osa/pipeline.ts";
+import { renderOsaRunReport, runOsaCommand } from "../osa/pipeline.ts";
 import type { OsaDeps } from "../osa/pipeline.ts";
 import { MinIntervalLimiter } from "../research/net/http.ts";
 import type { CheckResult, Checker } from "./checker.ts";
@@ -123,7 +123,7 @@ test("formal auto: the model is written, checked, reviewed, locked with the spec
   assert.match(committed, new RegExp(`${specDir}/formal/Booking.tla`));
   assert.match(committed, /^formal\/Booking\.tla$/m);
   assert.ok((report.tldr ?? []).some((l) => /^\*\*Design check:\*\* 2 rules hold in every order of events \(2 people and 2 seats\)\. 1 safety check in the design is shown to be needed\./.test(l)), (report.tldr ?? []).join("\n"));
-  assert.ok((report.tldr ?? []).some((l) => /Not checked: payment, cancelling a booking, network failures/.test(l)));
+  assert.ok((report.tldr ?? []).some((l) => /Not checked: payment; cancelling a booking; network failures\./.test(l)));
   const contextCommits = execFileSync("git", ["log", "-S", "Formal design models (checked by OSA after every phase)", "--format=%s"], { cwd: repoDir, encoding: "utf8" });
   assert.match(contextCommits, /initial phase context/, "the build agents are told about the models");
   const summary = await readFile(`${repoDir}/${report.summary_path as string}`, "utf8");
@@ -264,4 +264,13 @@ test("build check: code under a path the model describes changes but the model d
   assert.equal(checker.checks, before);
   assert.match(warnings[0] ?? "", /Phase 1 changed code that a design model describes \(src\/booking\/book\.ts\) but did not change the model in formal\//);
   assert.equal((await check.final()).passed, true);
+});
+
+test("formal with --spec-only: the report still carries the design check and prints it", async () => {
+  const repoDir = await tempGitRepo();
+  const model = withFormalReplies(['```json\n{ "status": "not-needed", "reason": "A word counter holds no shared state." }\n```']);
+  const report = await runOsaCommand({ ...opts(repoDir), build: false }, deps(repoDir, { config: formalConfig("auto"), textCall: model.call }));
+  assert.equal(report.stage, "spec");
+  assert.equal(report.formal?.design?.status, "not-needed");
+  assert.match(renderOsaRunReport(report), /^Design check: no model needed \(A word counter holds no shared state\.\)$/m);
 });

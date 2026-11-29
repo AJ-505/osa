@@ -36,6 +36,8 @@ export interface FormalFinal {
 
 export const DESIGN_NOT_CODE = "This checks a model of the design, not every line of the code.";
 
+const OMITS_SHOWN = 3;
+
 const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
 
 export function designCheckTldr(s: FormalSummary): string[] {
@@ -49,7 +51,7 @@ export function designCheckTldr(s: FormalSummary): string[] {
   ];
   for (const m of s.models) for (const r of m.rules) lines.push(`- ${r.text} (${r.criterion})`);
   if (s.fixedSequences.length > 0) lines.push(`- The check found ${plural(s.fixedSequences.length, "order of events", "orders of events")} that broke a rule; the design was changed and a test for each is now required.`);
-  if (omits.length > 0) lines.push(`- Not checked: ${omits.join(", ")}.`);
+  if (omits.length > 0) lines.push(`- Not checked: ${omits.slice(0, OMITS_SHOWN).join("; ")}${omits.length > OMITS_SHOWN ? `; and ${plural(omits.length - OMITS_SHOWN, "more thing", "more things")} listed in the spec` : ""}.`);
   for (const w of s.warnings) lines.push(`- ${w}`);
   return lines;
 }

@@ -754,6 +754,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     assumptions: counts(outcome.prd),
     research: researchSummary,
     spec: specSummary,
+    formal: { design: carried.formal, final: null },
   };
 
   // ---- project memory: written from the run's record (never mid-run chatter) at EVERY run end ----
@@ -1265,7 +1266,7 @@ export function renderOsaRunReport(report: OsaRunReport): string {
   const design = report.formal?.design ?? null;
   if (design !== null) {
     const rules = design.models.reduce((n, m) => n + m.rules.length, 0);
-    lines.push(design.status === "passed" ? `Design check: ${String(rules)} rule(s) held in every order of events (${design.models.map((m) => m.bounds).join("; ")})` : `Design check: ${design.status} (${design.reason})`);
+    lines.push(design.status === "passed" ? `Design check: ${String(rules)} rule(s) held in every order of events (${design.models.map((m) => m.bounds).join("; ")})` : `Design check: ${design.status === "skipped" ? "skipped" : "no model needed"} (${design.reason})`);
   }
   const final = report.formal?.final ?? null;
   if (final !== null) lines.push(final.passed ? "Design models after the build: still hold every rule" : "Design models after the build: FAILED");

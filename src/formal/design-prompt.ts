@@ -81,7 +81,7 @@ const RULES = [
   "- Each rule is an INVARIANT (or a PROPERTY) in the .cfg. Each rule links to one acceptance criterion of the PRD (AC<n>) or of the spec (S<n>). Use the exact name in the .cfg and in the manifest.",
   "- A rule must be able to fail. Never write a rule that is always true.",
   '- "mutants" lists the safety checks of the design. For each one, "find" is the EXACT text of the module (whole lines, with their spaces and the final newline) that does the check, "replace" is what is left without it (usually ""), and "breaks" is the rule that must then fail. Each "find" must appear exactly once in the module. At least one per model.',
-  '- "bounds" says the limits in plain words. "omits" lists, honestly, what the model leaves out. "describes" lists the source folders the model is about, as the spec names them.',
+  '- "bounds" says the limits in a few plain words, at most 160 characters (for example "3 people and 2 seats"). "omits" lists, honestly, what the model leaves out. "describes" lists the source folders the model is about, as the spec names them.',
   "- At most 3 models. Fewer is better. Model only the parts where the order of events matters.",
 ];
 
@@ -143,6 +143,13 @@ export function buildFixPrompt(docs: DesignDocs, previous: WrittenModel | null, 
 
 const FENCE = /```([a-z]+)[ \t]*([A-Za-z0-9_]*)[^\n]*\n([\s\S]*?)\n?```/g;
 
+const MAX_BOUNDS = 160;
+
+function boundsProblems(manifest: FormalManifest): string[] {
+  if (manifest.status !== "needed") return [];
+  return manifest.models.filter((m) => m.bounds.length > MAX_BOUNDS).map((m) => `The "bounds" of ${m.module} has ${String(m.bounds.length)} characters; keep it to ${String(MAX_BOUNDS)} or fewer, and move the rest to "omits".`);
+}
+
 export function parseWriterReply(text: string): { readonly written: WrittenModel } | { readonly problem: string } {
   const blocks = [...text.matchAll(FENCE)].map((m) => ({ lang: m[1] ?? "", name: m[2] ?? "", body: m[3] ?? "" }));
   const jsonBlock = blocks.find((b) => b.lang === "json");
@@ -155,7 +162,7 @@ export function parseWriterReply(text: string): { readonly written: WrittenModel
   const parsed = FormalManifest.safeParse(json);
   if (!parsed.success) return { problem: `The manifest does not have the expected shape: ${z.prettifyError(parsed.error)}` };
   const manifest = parsed.data;
-  const shape = manifestProblems(manifest);
+  const shape = [...manifestProblems(manifest), ...boundsProblems(manifest)];
   if (shape.length > 0) return { problem: shape.join(" ") };
   const designBlock = blocks.find((b) => b.lang === "design");
   if (manifest.status === "not-needed") return { written: { manifest, files: {}, designChange: null } };

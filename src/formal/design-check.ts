@@ -64,11 +64,17 @@ export function applyDesignCheck(specMarkdown: string, summary: FormalSummary, f
     "### Rules",
     "",
   );
-  for (const m of summary.models) for (const r of m.rules) lines.push(`- \`${r.name}\` (${r.criterion}): ${r.text} _(${m.module}, ${m.bounds})_`);
-  if (summary.designChanges.length > 0) lines.push("", "### Design changes found by the check", "", ...summary.designChanges.map((d) => d.trim()), "");
+  for (const m of summary.models) {
+    if (summary.models.length > 1) lines.push(`#### ${m.module}`, "");
+    lines.push(`Checked with ${m.bounds}.`, "");
+    for (const r of m.rules) lines.push(`- \`${r.name}\` (${r.criterion}): ${r.text}`);
+    lines.push("");
+    if (m.omits.length > 0) lines.push("Not checked by this model:", "", ...m.omits.map((o) => `- ${o}`), "");
+  }
+  if (summary.designChanges.length > 0) lines.push("### Design changes found by the check", "", ...summary.designChanges.map((d) => d.trim()), "");
   if (summary.fixedSequences.length > 0) {
     let n = nextCriterionNumber(specMarkdown);
-    lines.push("", "### Additional acceptance criteria", "");
+    lines.push("### Additional acceptance criteria", "");
     for (const s of summary.fixedSequences) lines.push(`S${String(n++)}. A test runs the order of events "${s.sequence}" against the real code and shows that it cannot break the rule: ${s.text} _(design check: ${s.rule})_`);
   }
   return `${specMarkdown.trimEnd()}\n\n${lines.join("\n").trimEnd()}\n`;

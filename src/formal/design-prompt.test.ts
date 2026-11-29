@@ -126,3 +126,15 @@ test("the tla-ts pin: an exact version on the npm registry only, with a sha512 a
   assert.equal(tlaTsEntryPath("/x"), `/x/${TLA_TS_VERSION}/package/dist/index.js`);
   assert.equal(resolveTlaTsDir("C:\\tools\\tla"), "C:/tools/tla");
 });
+
+test("long limits are refused, and a long 'not checked' list is cut in the TL;DR but kept whole in the spec", async () => {
+  const long = parseWriterReply(reply({ ...manifest, models: [{ ...manifest.models[0], bounds: "x".repeat(161) }] }));
+  assert.ok("problem" in long && /bounds/.test(long.problem));
+  const { designCheckTldr } = await import("../domain/formal-summary.ts");
+  const omits = ["payment", "refunds", "network failures", "restarts", "clock drift"];
+  const summary: FormalSummary = { status: "passed", reason: "r", writer: "w", reviewer: "r", rounds: 1, models: [{ module: "Seat", bounds: "2 people, 1 seat", omits, describes: [], rules: manifest.models[0]?.rules ?? [], distinctStates: 9, ms: 1, mutants: [] }], fixedSequences: [], designChanges: [], warnings: [] };
+  assert.ok(designCheckTldr(summary).includes("- Not checked: payment; refunds; network failures; and 2 more things listed in the spec."));
+  const spec = applyDesignCheck(docs.specMarkdown, summary, "x");
+  for (const o of omits) assert.match(spec, new RegExp(`^- ${o}$`, "m"));
+  assert.match(spec, /Checked with 2 people, 1 seat\.\n\n- `Safe` \(AC1\): One holder per seat\.\n\nNot checked by this model:/);
+});
