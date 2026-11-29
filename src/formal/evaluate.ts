@@ -1,5 +1,5 @@
 import type { CheckOutcome, Checker, ModelSource, TraceStep } from "./checker.ts";
-import type { FormalModel, FormalMutant } from "./manifest.ts";
+import { type FormalModel, type FormalMutant, lf } from "./manifest.ts";
 
 export interface MutantVerdict {
   readonly guard: string;
@@ -43,9 +43,10 @@ export function judgeBase(model: FormalModel, outcome: CheckOutcome): { readonly
 }
 
 export function applyMutant(source: string, mutant: FormalMutant): string | null {
-  const at = source.indexOf(mutant.find);
-  if (at < 0 || source.indexOf(mutant.find, at + 1) >= 0) return null;
-  return `${source.slice(0, at)}${mutant.replace}${source.slice(at + mutant.find.length)}`;
+  const [text, find] = [lf(source), lf(mutant.find)];
+  const at = text.indexOf(find);
+  if (at < 0 || text.indexOf(find, at + 1) >= 0) return null;
+  return `${text.slice(0, at)}${lf(mutant.replace)}${text.slice(at + find.length)}`;
 }
 
 export function judgeMutant(mutant: FormalMutant, outcome: CheckOutcome | null): MutantVerdict {

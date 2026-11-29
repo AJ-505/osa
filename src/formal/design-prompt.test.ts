@@ -7,6 +7,7 @@ import type { FetchFn } from "../research/net/http.ts";
 import { PinnedDownloadError, downloadPinned, isAllowedUrl } from "../research/net/pinned-download.ts";
 import type { PinnedFile } from "../research/net/pinned-download.ts";
 import { TLA_TS_TARBALL, TLA_TS_VERSION, resolveTlaTsDir, tlaTsEntryPath } from "../research/net/tla-download.ts";
+import { designCheckTldr } from "../domain/formal-summary.ts";
 import { applyDesignCheck, chooseWriter, nextCriterionNumber, weakWriterWarning } from "./design-check.ts";
 import { buildFixPrompt, buildWriterPrompt, parseReview, parseWriterReply } from "./design-prompt.ts";
 import type { FormalSummary } from "./summary.ts";
@@ -127,10 +128,9 @@ test("the tla-ts pin: an exact version on the npm registry only, with a sha512 a
   assert.equal(resolveTlaTsDir("C:\\tools\\tla"), "C:/tools/tla");
 });
 
-test("long limits are refused, and a long 'not checked' list is cut in the TL;DR but kept whole in the spec", async () => {
+test("long limits are refused, and a long 'not checked' list is cut in the TL;DR but kept whole in the spec", () => {
   const long = parseWriterReply(reply({ ...manifest, models: [{ ...manifest.models[0], bounds: "x".repeat(161) }] }));
   assert.ok("problem" in long && /bounds/.test(long.problem));
-  const { designCheckTldr } = await import("../domain/formal-summary.ts");
   const omits = ["payment", "refunds", "network failures", "restarts", "clock drift"];
   const summary: FormalSummary = { status: "passed", reason: "r", writer: "w", reviewer: "r", rounds: 1, models: [{ module: "Seat", bounds: "2 people, 1 seat", omits, describes: [], rules: manifest.models[0]?.rules ?? [], distinctStates: 9, ms: 1, mutants: [] }], fixedSequences: [], designChanges: [], warnings: [] };
   assert.ok(designCheckTldr(summary).includes("- Not checked: payment; refunds; network failures; and 2 more things listed in the spec."));

@@ -8,7 +8,7 @@ import { sha256String } from "../util/hash.ts";
 import { changedPaths, commitPaths, revParse } from "../verify/git.ts";
 import { type Checker, processChecker } from "./checker.ts";
 import { checkManifest } from "./check-dir.ts";
-import { type FormalManifest, readManifest, readModelSource } from "./manifest.ts";
+import { type FormalManifest, lf, readManifest, readModelSource } from "./manifest.ts";
 import { finalOf } from "./summary.ts";
 
 export const REPO_FORMAL_DIR = "formal";
@@ -60,7 +60,7 @@ async function dirFingerprint(dirAbs: string): Promise<string> {
     return "missing";
   }
   const parts: string[] = [];
-  for (const name of names) parts.push(`${name}\n${await readFile(`${dirAbs}/${name}`, "utf8")}`);
+  for (const name of names) parts.push(`${name}\n${lf(await readFile(`${dirAbs}/${name}`, "utf8"))}`);
   return sha256String(parts.join("\n\u0000\n"));
 }
 

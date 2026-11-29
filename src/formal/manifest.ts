@@ -71,14 +71,16 @@ export async function readManifest(dirAbs: string): Promise<{ readonly manifest:
   return problems.length === 0 ? { manifest: parsed.data } : { problem: problems.join(" ") };
 }
 
+export const lf = (text: string): string => text.replace(/\r\n?/g, "\n");
+
 export async function readModelSource(dirAbs: string, module: string): Promise<ModelSource | { readonly problem: string }> {
   const modules: Record<string, string> = {};
   for (const name of await readdir(dirAbs)) {
-    if (name.endsWith(".tla")) modules[name.slice(0, -4)] = await readFile(`${dirAbs}/${name}`, "utf8");
+    if (name.endsWith(".tla")) modules[name.slice(0, -4)] = lf(await readFile(`${dirAbs}/${name}`, "utf8"));
   }
   if (modules[module] === undefined) return { problem: `There is no ${module}.tla in ${dirAbs}.` };
   try {
-    return { main: module, modules, cfg: await readFile(`${dirAbs}/${module}.cfg`, "utf8") };
+    return { main: module, modules, cfg: lf(await readFile(`${dirAbs}/${module}.cfg`, "utf8")) };
   } catch {
     return { problem: `There is no ${module}.cfg in ${dirAbs}.` };
   }

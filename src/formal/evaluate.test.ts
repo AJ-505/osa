@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import type { CheckOutcome, CheckResult, Checker, ModelSource } from "./checker.ts";
 import { applyMutant, describeSequence, evaluateModel, judgeBase, judgeMutant } from "./evaluate.ts";
-import type { FormalModel } from "./manifest.ts";
+import { type FormalModel, readModelSource } from "./manifest.ts";
 
 const model: FormalModel = {
   module: "Booking",
@@ -53,6 +55,18 @@ test("applyMutant needs the text to appear exactly once", () => {
   assert.equal(applyMutant("a /\\ Free(t)\nb", model.mutants[0] as never), "a b");
   assert.equal(applyMutant("nothing here", model.mutants[0] as never), null);
   assert.equal(applyMutant("/\\ Free(t)\n/\\ Free(t)\n", model.mutants[0] as never), null);
+  assert.equal(applyMutant("a /\\ Free(t)\r\nb", model.mutants[0] as never), "a b", "a model checked out with Windows line endings");
+  assert.equal(applyMutant("a /\\ Free(t)\nb", { ...(model.mutants[0] as object), find: "/\\ Free(t)\r\n" } as never), "a b", "a mutant written with Windows line endings");
+});
+
+test("readModelSource reads Windows line endings as plain newlines", async () => {
+  const dir = await mkdtemp(`${tmpdir()}/osa-crlf-`);
+  await writeFile(`${dir}/M.tla`, "---- MODULE M ----\r\nX == 1\r\n====\r\n");
+  await writeFile(`${dir}/M.cfg`, "INVARIANT X\r\n");
+  const source = await readModelSource(dir, "M");
+  assert.ok(!("problem" in source));
+  assert.equal(source.modules["M"], "---- MODULE M ----\nX == 1\n====\n");
+  assert.equal(source.cfg, "INVARIANT X\n");
 });
 
 test("judgeMutant counts a broken copy as caught only when the named rule breaks", () => {

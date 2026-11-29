@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { NO_QUESTIONS } from "../osa/prompt-rules.ts";
 import { extractJsonObject } from "../osa/intake.ts";
-import { FormalManifest, manifestProblems } from "./manifest.ts";
+import { FormalManifest, lf, manifestProblems } from "./manifest.ts";
 
 export interface DesignDocs {
   readonly prdMarkdown: string;
@@ -150,7 +150,8 @@ function boundsProblems(manifest: FormalManifest): string[] {
   return manifest.models.filter((m) => m.bounds.length > MAX_BOUNDS).map((m) => `The "bounds" of ${m.module} has ${String(m.bounds.length)} characters; keep it to ${String(MAX_BOUNDS)} or fewer, and move the rest to "omits".`);
 }
 
-export function parseWriterReply(text: string): { readonly written: WrittenModel } | { readonly problem: string } {
+export function parseWriterReply(reply: string): { readonly written: WrittenModel } | { readonly problem: string } {
+  const text = lf(reply);
   const blocks = [...text.matchAll(FENCE)].map((m) => ({ lang: m[1] ?? "", name: m[2] ?? "", body: m[3] ?? "" }));
   const jsonBlock = blocks.find((b) => b.lang === "json");
   let json: unknown;

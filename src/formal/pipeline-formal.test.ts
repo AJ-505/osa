@@ -16,6 +16,8 @@ import { renderOsaRunReport, runOsaCommand } from "../osa/pipeline.ts";
 import type { OsaDeps } from "../osa/pipeline.ts";
 import { MinIntervalLimiter } from "../research/net/http.ts";
 import type { CheckResult, Checker } from "./checker.ts";
+import { createBuildCheck } from "./build-check.ts";
+import { lf } from "./manifest.ts";
 
 const RUN_ID = "f0f0f0f0-f0f0-4f0f-8f0f-f0f0f0f0f0f0";
 const io: LockIO = { show: () => undefined, choose: () => Promise.resolve("lock"), edit: () => Promise.resolve() };
@@ -25,7 +27,7 @@ const GUARD = "           /\\ Free(target[p])\n";
 
 async function exampleReply(edit: (tla: string) => string = (t) => t): Promise<string> {
   const [json, tla, cfg] = await Promise.all(["formal.json", "Booking.tla", "Booking.cfg"].map((f) => readFile(new URL(f, EXAMPLE), "utf8")));
-  return ["```json", (json as string).trim(), "```", "```tla", edit(tla as string).trim(), "```", "```cfg Booking", (cfg as string).trim(), "```"].join("\n");
+  return ["```json", lf(json as string).trim(), "```", "```tla", edit(lf(tla as string)).trim(), "```", "```cfg Booking", lf(cfg as string).trim(), "```"].join("\n");
 }
 
 const passed = (over: Partial<CheckResult>): CheckResult => ({
@@ -250,7 +252,6 @@ test("build check: code under a path the model describes changes but the model d
   json.models[0] = { ...json.models[0], describes: ["src/booking"] };
   await writeFile(`${approved}/formal.json`, JSON.stringify(json));
   const checker = fakeChecker();
-  const { createBuildCheck } = await import("./build-check.ts");
   const check = await createBuildCheck({ repoDir, approvedDirAbs: approved, formal: OsaConfig.parse({}).formal, events: new MemoryEventSink(RUN_ID), checker });
   assert.ok(check !== null);
   await check.install(RUN_ID);
