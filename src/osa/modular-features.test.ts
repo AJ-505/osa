@@ -65,7 +65,7 @@ async function staticClosure(entry: string): Promise<string[]> {
   return [...seen];
 }
 
-const PLUGIN_FILES = (rel: string): boolean => rel === "src/trim/trim1.ts" || rel.startsWith("src/code-index/cbm/") || rel === "src/code-index/fusion.ts";
+const PLUGIN_FILES = (rel: string): boolean => rel === "src/trim/trim1.ts" || rel.startsWith("src/code-index/cbm/") || rel === "src/code-index/fusion.ts" || rel.startsWith("src/formal/");
 
 test("staticImports sees runtime imports and re-exports only: not `import type`, not dynamic import()", () => {
   const src = [
@@ -108,14 +108,15 @@ test("precedence flag > config > default, and the reported source says which won
     ["index.engine", "lexical", false, "default"],
     ["trim.enabled", "off", false, "default"],
     ["intake.quoteStatedRules", "off", false, "default"],
+    ["formal.mode", "off", false, "default"],
   ]);
-  const file = OsaConfig.parse({ index: { engine: "cbm" }, trim: { enabled: true }, intake: { quoteStatedRules: true } });
-  const explicit = { indexEngine: true, trim: true, quoteStatedRules: true };
-  assert.deepEqual(describeFeatures(file, explicit).map((f) => [f.value, f.source]), [["cbm", "config"], ["on", "config"], ["on", "config"]]);
-  const flags = { indexEngine: "lexical", trim: false } as const;
+  const file = OsaConfig.parse({ index: { engine: "cbm" }, trim: { enabled: true }, intake: { quoteStatedRules: true }, formal: { mode: "required" } });
+  const explicit = { indexEngine: true, trim: true, quoteStatedRules: true, formal: true };
+  assert.deepEqual(describeFeatures(file, explicit).map((f) => [f.value, f.source]), [["cbm", "config"], ["on", "config"], ["on", "config"], ["required", "config"]]);
+  const flags = { indexEngine: "lexical", trim: false, formal: "auto" } as const;
   const eff = applyFeatureFlags(file, flags);
-  assert.deepEqual(describeFeatures(eff, explicit, flags).map((f) => [f.value, f.source]), [["lexical", "flag"], ["off", "flag"], ["on", "config"]], "a flag beats the file; a switch without a flag keeps the file's value");
-  assert.deepEqual(describeFeatures(applyFeatureFlags(dflt, { trim: true }), { indexEngine: false, trim: false, quoteStatedRules: false }, { trim: true }).map((f) => f.source), ["default", "flag", "default"]);
+  assert.deepEqual(describeFeatures(eff, explicit, flags).map((f) => [f.value, f.source]), [["lexical", "flag"], ["off", "flag"], ["on", "config"], ["auto", "flag"]], "a flag beats the file; a switch without a flag keeps the file's value");
+  assert.deepEqual(describeFeatures(applyFeatureFlags(dflt, { trim: true }), { indexEngine: false, trim: false, quoteStatedRules: false, formal: false }, { trim: true }).map((f) => f.source), ["default", "flag", "default", "default"]);
 });
 
 test("feature flags parse on every command that takes them; a bad --index-engine value is a UsageError", () => {
@@ -123,6 +124,9 @@ test("feature flags parse on every command that takes them; a bad --index-engine
   assert.deepEqual(parseFeatureFlag(["--trim"], 0), { patch: { trim: true }, last: 0 });
   assert.deepEqual(parseFeatureFlag(["--no-trim"], 0), { patch: { trim: false }, last: 0 });
   assert.deepEqual(parseFeatureFlag(["--quote-stated-rules"], 0), { patch: { quoteStatedRules: true }, last: 0 });
+  assert.deepEqual(parseFeatureFlag(["--formal"], 0), { patch: { formal: "auto" }, last: 0 });
+  assert.deepEqual(parseFeatureFlag(["--formal-required"], 0), { patch: { formal: "required" }, last: 0 });
+  assert.deepEqual(parseFeatureFlag(["--no-formal"], 0), { patch: { formal: "off" }, last: 0 });
   assert.equal(parseFeatureFlag(["--json"], 0), null);
   assert.throws(() => parseFeatureFlag(["--index-engine", "elastic"], 0), UsageError);
   assert.throws(() => parseFeatureFlag(["--index-engine"], 0), UsageError);
@@ -199,6 +203,7 @@ test("ALL OFF (the defaults): no CBM engine is opened, no trim-1 binary is probe
     ["index.engine", "disabled", "lexical", "default"],
     ["trim.enabled", "disabled", "off", "default"],
     ["intake.quoteStatedRules", "disabled", "off", "default"],
+    ["formal.mode", "disabled", "off", "default"],
   ]);
   // step 14 still ran and wrote the plain-language summary
   assert.ok(events.events.some((e) => e.event === "step14_done"));
@@ -222,7 +227,7 @@ test("ALL ON: the CBM engine is opened and used, trim-1 is probed, the stated ru
   assert.ok(trimCalls.length >= 1, "trim-1 was probed");
   assert.ok(events.events.filter((e) => e.event === "code_search_engine").every((e) => e.data["engine"] === "cbm"));
   assert.ok(model.log.find((l) => l.purpose === "intake")?.req.prompt.includes('"statedRequirements"'), "intake was asked for the stated rules");
-  assert.deepEqual(events.events.filter((e) => e.event === "feature_state").map((e) => [e.data["state"], e.data["value"]]), [["enabled", "cbm"], ["enabled", "on"], ["enabled", "on"]]);
+  assert.deepEqual(events.events.filter((e) => e.event === "feature_state").map((e) => [e.data["state"], e.data["value"]]), [["enabled", "cbm"], ["enabled", "on"], ["enabled", "on"], ["disabled", "off"]]);
 });
 
 test("PRECEDENCE in a real run: osa.config.json switches CBM and trim-1 on, then --index-engine lexical / --no-trim turn them off for that run; the events say 'config' and 'flag'", async () => {
@@ -242,11 +247,11 @@ test("PRECEDENCE in a real run: osa.config.json switches CBM and trim-1 on, then
   };
   const fromConfig = await run({});
   assert.ok(fromConfig.cbmCalls.includes("OPENED") && fromConfig.trimCalls.length >= 1, "the config file alone switched both on");
-  assert.deepEqual(fromConfig.events.events.filter((e) => e.event === "feature_state").map((e) => e.data["source"]), ["config", "config", "default"]);
+  assert.deepEqual(fromConfig.events.events.filter((e) => e.event === "feature_state").map((e) => e.data["source"]), ["config", "config", "default", "default"]);
   const overridden = await run({ indexEngine: "lexical", trim: false });
   assert.deepEqual(overridden.cbmCalls, [], "--index-engine lexical beat the config");
   assert.deepEqual(overridden.trimCalls, [], "--no-trim beat the config");
-  assert.deepEqual(overridden.events.events.filter((e) => e.event === "feature_state").map((e) => [e.data["state"], e.data["source"]]), [["disabled", "flag"], ["disabled", "flag"], ["disabled", "default"]]);
+  assert.deepEqual(overridden.events.events.filter((e) => e.event === "feature_state").map((e) => [e.data["state"], e.data["source"]]), [["disabled", "flag"], ["disabled", "flag"], ["disabled", "default"], ["disabled", "default"]]);
 });
 
 // ---- 4. the pieces, each with its feature off ----------------------------------------------------------------------------------
@@ -302,7 +307,7 @@ test("doctor: with the features OFF and their binaries absent, nothing fails or 
   const off = await featureReport(dir, {});
   assert.ok(off.features !== null);
   assert.deepEqual(off.warnings, [], "disabled + missing binaries = silence");
-  assert.deepEqual(off.features.map((f) => [f.id, f.enabled, f.source]), [["index.engine", false, "config"], ["trim.enabled", false, "config"], ["intake.quoteStatedRules", false, "default"]]);
+  assert.deepEqual(off.features.map((f) => [f.id, f.enabled, f.source]), [["index.engine", false, "config"], ["trim.enabled", false, "config"], ["intake.quoteStatedRules", false, "default"], ["formal.mode", false, "default"]]);
   const on = await featureReport(dir, { indexEngine: "cbm", trim: true });
   assert.equal(on.warnings.length, 2);
   assert.match(on.warnings.join(" "), /codebase-memory-mcp binary is not at[\s\S]*trim-1 binary is not at/);
@@ -314,7 +319,7 @@ test("doctor: with the features OFF and their binaries absent, nothing fails or 
   const { report, exitCode } = await runDoctor(ROOT, { json: true, only: "boundary" });
   assert.equal(exitCode, ExitCode.OK);
   assert.equal(report.ok, true);
-  assert.equal(report.features?.length, 3);
+  assert.equal(report.features?.length, 4);
   assert.ok((report.warnings ?? []).every((w) => !/cbm|trim-1/i.test(w)), "no feature warning in this repository's own report");
 });
 
@@ -327,7 +332,7 @@ test("`osa features` lists each switch with its state and source, honours flags,
   assert.match(text, /context trimmer \(trim-1\)[\s\S]*state:\s+ENABLED \(on\), set by config/);
   const json = JSON.parse(execFileSync(process.execPath, [main, "features", "--repo-dir", dir, "--json", "--no-trim", "--index-engine", "cbm"], { encoding: "utf8" })) as { features: { id: string; value: string; source: string }[]; config_file: string };
   assert.equal(json.config_file, "osa.config.json");
-  assert.deepEqual(json.features.map((f) => [f.id, f.value, f.source]), [["index.engine", "cbm", "flag"], ["trim.enabled", "off", "flag"], ["intake.quoteStatedRules", "off", "default"]]);
+  assert.deepEqual(json.features.map((f) => [f.id, f.value, f.source]), [["index.engine", "cbm", "flag"], ["trim.enabled", "off", "flag"], ["intake.quoteStatedRules", "off", "default"], ["formal.mode", "off", "default"]]);
 });
 
 test("the hybrid (embeddings) engine is a third value of the one index switch: flag, description, and a doctor warning while it is not configured", async () => {

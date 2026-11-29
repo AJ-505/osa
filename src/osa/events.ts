@@ -30,6 +30,11 @@ export const OSA_EVENT_NAMES = [
   "memory_written",
   "global_memory_written",
   "global_memory_failed",
+  "formal_round",
+  "formal_review",
+  "formal_check_done",
+  "formal_phase_check",
+  "formal_final_check",
   // additions
   "run_started",
   "run_resumed",

@@ -643,3 +643,11 @@ let a restarted server resume from disk, is still a stub. Tests replaced because
 `spec_only`, one build per repository) and the tool-list pins in `src/code-index/surfaces.test.ts` and `src/mcp/server.test.ts` (now include `osa_spec`), plus the `osa_plan` next-step
 assertion about `accept_risky_assumptions` (that flag now belongs to `osa_build`). Breaking for any client that called the old two-step flow: published 0.4.x clients must move to
 plan/spec/build. *(risky -- changes the public MCP tool contract; the next release should be 0.5.0)*
+
+**S-13 -- The design check (tla-ts) is a fourth plug-in, off by default.** `formal.mode` is `off`, `auto` or `required`. With it off, no file under `src/formal/` is loaded (the static import test in `modular-features.test.ts` now covers `src/formal/`). The only new network use is the pinned tla-ts download from `registry.npmjs.org`, inside `src/research/net/` as B3 allows. The download code that CBM used is now one shared module (`pinned-download.ts`); the CBM tests still pass without change. *(safe)*
+
+**S-14 -- The models live in `formal/` at the root of the target repository, not next to the code.** A model describes a design, and the code that a model describes can move between phases. `describes` lists the paths a model covers; a phase that changes those paths but not the model gets a warning only, because OSA cannot tell if the change matters to the design. *(risky -- a model can drift from the code with only a warning)*
+
+**S-15 -- A failed design check during the build stops the run; it is not sent back to the build agents.** A rule change (exit 27) or a model that no longer passes (exit 26) after a phase throws, as a PRD change does. A retry loop with the build agents was not added, because a phase that weakens an approved rule is a contract break, not a bug to fix in place. *(risky -- one bad phase ends the run; resume is possible)*
+
+**S-16 -- A small writer model is allowed but reported.** When both seats are small models (for example two Haiku seats), the design check still runs, and a warning says that a passing check from a small model should be treated with care. *(safe)*

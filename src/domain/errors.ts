@@ -48,6 +48,8 @@ export const ExitCode = {
   APPLICATION_CHECK_FAILED: 24,
   /** The person cancelled a running run (osa_cancel); child processes were stopped and nothing further was started. */
   RUN_CANCELLED: 25,
+  FORMAL_CHECK_FAILED: 26,
+  FORMAL_RULE_CHANGED: 27,
 } as const;
 
 /** The type of a value in {@link ExitCode}. */
@@ -112,6 +114,16 @@ export class MissingHandoffError extends OsaError {
 export class RunCancelledError extends OsaError {
   readonly exitCode = ExitCode.RUN_CANCELLED;
   readonly code = "RUN_CANCELLED";
+}
+
+export class FormalCheckFailedError extends OsaError {
+  readonly exitCode = ExitCode.FORMAL_CHECK_FAILED;
+  readonly code = "FORMAL_CHECK_FAILED";
+}
+
+export class FormalRuleChangedError extends OsaError {
+  readonly exitCode = ExitCode.FORMAL_RULE_CHANGED;
+  readonly code = "FORMAL_RULE_CHANGED";
 }
 
 /** A transcript-shaped key was found in a relay payload before schema parsing (PRD §9 FM2, §7 I5). */

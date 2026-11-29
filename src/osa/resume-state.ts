@@ -10,6 +10,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { osaDir } from "../util/paths.ts";
+import { FormalSummary } from "../domain/formal-summary.ts";
 
 export const ResumeState = z.strictObject({
   schema_version: z.literal(1),
@@ -33,6 +34,7 @@ export const ResumeState = z.strictObject({
   }),
   architecture: z.strictObject({ chosen: z.string(), why: z.string(), provider: z.string() }).nullable(),
   implications: z.strictObject({ acceptanceAdded: z.number().int().nonnegative(), outOfScopeAdded: z.number().int().nonnegative() }).nullable(),
+  formal: FormalSummary.nullable().default(null),
   /** The deterministic approval TL;DR, one entry per line. */
   tldr: z.array(z.string()),
   created_at: z.string().min(1),
@@ -44,7 +46,7 @@ export function resumeStatePath(repoDir: string, runId: string): string {
   return `${osaDir(repoDir)}/runs/${runId}/resume-state.json`;
 }
 
-export async function writeResumeState(repoDir: string, state: ResumeState): Promise<void> {
+export async function writeResumeState(repoDir: string, state: z.input<typeof ResumeState>): Promise<void> {
   const path = resumeStatePath(repoDir, state.run_id);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, JSON.stringify(state, null, 2) + "\n", "utf8");

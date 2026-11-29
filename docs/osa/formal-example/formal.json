@@ -1,0 +1,19 @@
+{
+  "status": "needed",
+  "reason": "Two people can try to book the same seat at the same time, so the order of their steps matters.",
+  "models": [
+    {
+      "module": "Booking",
+      "bounds": "2 people and 2 seats",
+      "omits": ["payment", "cancelling a booking", "network failures"],
+      "describes": ["src/booking"],
+      "rules": [
+        { "name": "NoDoubleBooking", "text": "Two people never hold the same seat.", "criterion": "AC1" },
+        { "name": "OneSeatEach", "text": "One person never holds more than one seat.", "criterion": "AC2" }
+      ],
+      "mutants": [
+        { "guard": "check again that the seat is free just before booking", "find": "           /\\ Free(target[p])\n", "replace": "", "breaks": "NoDoubleBooking" }
+      ]
+    }
+  ]
+}

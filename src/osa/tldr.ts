@@ -14,6 +14,7 @@ export interface TldrInput {
   readonly researchSkipped: boolean;
   readonly flaggedClaims: readonly string[];
   readonly reviewText: string;
+  readonly designCheck?: readonly string[];
 }
 
 /** Successful TL;DR or a stop-and-report message. */
@@ -86,6 +87,8 @@ export function buildApprovalTldr(input: TldrInput): TldrResult {
     lines.push(`**Decisions:** ${String(input.specAssumptions.length)} decision(s) logged during spec writing${untaggedCount > 0 ? ` (${String(untaggedCount)} without an explicit risk tag)` : ""}`);
     lines.push("");
   }
+
+  if (input.designCheck !== undefined && input.designCheck.length > 0) lines.push(...input.designCheck, "");
 
   // Review independence.
   lines.push(`**Review:** ${input.reviewText}`);

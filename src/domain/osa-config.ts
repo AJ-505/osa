@@ -176,6 +176,15 @@ const MemoryConfig = z.strictObject({
     .prefault({}),
 });
 
+const FormalConfig = z.strictObject({
+  mode: z.enum(["off", "auto", "required"]).default("off"),
+  tlaTsDir: z.string().default(""),
+  timeoutMs: z.number().int().min(1000).max(3_600_000).default(120_000),
+  maxHeapMb: z.number().int().min(64).max(16_384).default(512),
+  workers: z.number().int().min(1).max(64).default(1),
+  rounds: z.number().int().min(1).max(8).default(4),
+});
+
 const ProvidersConfig = z.strictObject({
   /**
    * The two seats a run uses: seat 0 plans, writes the first executor turn and (by default) reviews; seat 1 writes the second executor turn,
@@ -220,6 +229,7 @@ export const OsaConfig = z
     index: IndexConfig.prefault({}),
     memory: MemoryConfig.prefault({}),
     providers: ProvidersConfig.prefault({}),
+    formal: FormalConfig.prefault({}),
   });
 
 /** The parsed (defaults applied) configuration. */

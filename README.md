@@ -61,6 +61,7 @@ The run lives inside the MCP server process, so keep the client open until it fi
 | 3 | **Research** | Runs unattended against the **locked** PRD: official documentation for every library/framework/API named (mandatory), arXiv + OpenAlex papers, public prior-art repos on GitHub -- then a **second AI model** (a different provider when you have two, otherwise a different model) checks the report against its sources. |
 | 4 | **Spec** | `context.md` + `PHASE_1_SPEC.md`, with documentation sources (a spec with none fails the phase). Gaps become logged *spec decisions*, never questions. |
 | 5 | **Agents** | A *lateral architecture* agent (the most independent model available) proposes a materially different design and the planner records which it chose and why; an *implication* agent turns second-order consequences into extra acceptance criteria / out-of-scope lines **in the spec** (never the PRD). |
+| 5b | **Design check** (plug-in, off by default) | With `formal.mode` on, one AI writes the design as a small TLA+ model with the rules it must keep, and [tla-ts](https://www.npmjs.com/package/tla-ts) checks every order of events inside small limits. A failing order goes back to the AI as a design bug; the fixed design and a required test for that order are added to the spec. A second AI checks that the model is honest about the spec. See `docs/osa/FORMAL.md`. |
 | 6 | **Confirm** | **The one human decision.** You see a TL;DR built from the spec, its logged decisions, what research could not confirm, and the risky and defaulted assumptions -- assembled without another model call -- tied to a hash of the spec. Approve or cancel. `--yes` approves only when nothing is risky (otherwise exit **19**); `--yes --accept-risky` approves everything and records each risky and defaulted item in the summary. |
 | 7 | **Build** | The dispatcher: per phase, executor / executor / reviewer turns across two seats (two providers, or two models of one), verified through git, file hashes and continuity checks. Around every phase: the PRD hash is re-verified, and **step 14** writes a trimmed handoff for the next phase plus a plain-language note for you. |
 | 8 | **Application check** | An agent *runs the finished project* in a disposable copy and tries each acceptance criterion. Unmet criteria **fail the run** (exit 24); a "met" without evidence doesn't count. |
@@ -103,6 +104,7 @@ Every key is optional; these are the defaults. A typo'd key is an error, not sil
                 "semantic": { "baseUrl": "", "model": "", "apiKeyEnv": "OSA_EMBEDDINGS_API_KEY", "candidateLimit": 300 },
                 "cbm": { "binaryPath": "", "workDir": "", "indexMode": "full" } },
   "memory":   { "enabled": true, "maxFactsPerFile": 200, "readBudgetChars": 3000 },
+  "formal":   { "mode": "off", "tlaTsDir": "", "timeoutMs": 120000, "maxHeapMb": 512, "workers": 1, "rounds": 4 },   // "off" | "auto" | "required"
   "providers": { "independence": "auto", "turnTimeoutMs": 1800000, "textTimeoutMs": 900000 }
   // optional: "providers.pair", "providers.seatModels", "providers.models", "providers.rolePins", "providers.modelOverrides",
   //           "agents.implicationProvider", "agents.applicationProvider"  (see "Providers, models and review independence")
@@ -162,9 +164,9 @@ stop removed -- see `docs/osa/ATTRIBUTION.md`.
 The one place OSA touches the network itself is `src/research/net/` -- the only directory exempt from the old "zero
 network calls" boundary rule, and held to a stricter one (global `fetch` only, no HTTP library, no dependency).
 
-## Optional plug-ins: CBM code index, trim-1, quoted stated rules (all OFF by default)
+## Optional plug-ins: CBM code index, trim-1, quoted stated rules, design check (all OFF by default)
 
-Three features are plug-ins with **one switch each**. When a switch is off, **none of that feature's code runs**: its
+Four features are plug-ins with **one switch each**. When a switch is off, **none of that feature's code runs**: its
 modules are not imported (a test proves no entry point can reach them), no binary is probed or spawned, no index or
 session is built, and nothing is written. Turning them off breaks and nags nothing: code search and the build-context
 injection use OSA's own lexical index, handoffs use the no-op trimmer, step 14 still writes the plain-language
@@ -176,6 +178,7 @@ is always on** (`token_breakdown` per phase and per run).
 | codebase-memory-mcp code index | `index.engine: "lexical" / "cbm"` (default `lexical`) | `--index-engine lexical / cbm` | ranked search plus a model-written query rewrite: the right file is in the top 5 for 79 % of 70 labelled queries (lexical index: 37 % on the 30 held-out ones). Retrieval only: token savings and answer quality are measured in `docs/osa/CBM_NOTES.md` section 6; little to save on greenfield builds |
 | trim-1 context trimmer | `trim.enabled: true / false` (default `false`) | `--trim` / `--no-trim` | saved 0.3-2.8 % of a run (Suite 1, 9) |
 | quote the person's stated rules into the acceptance criteria | `intake.quoteStatedRules: true / false` (default `false`) | `--quote-stated-rules` / `--no-quote-stated-rules` | most quoted criteria were trivial noise (Suite 9) |
+| design check with TLA+ models (tla-ts) | `formal.mode: "off" / "auto" / "required"` (default `off`) | `--formal` / `--formal-required` / `--no-formal` | adds AI calls and a model checker run before approval; only some projects have steps that can happen in a bad order |
 
 `osa features` lists each switch with its state and **where it was set** (`flag`, `config` or `default`); precedence is
 **flag > config > default**. The flags are accepted by `osa "<prompt>"`, `osa search`, `osa doctor` and `osa features`, so you can
@@ -184,6 +187,8 @@ Each run logs one `feature_state` event per switch (`feature`, `state`, `value`,
 it downloads the one pinned release (version and SHA-256 are in the code; a download that does not match is discarded; only GitHub's release hosts are contacted),
 unpacks it into `~/.osa/cbm`, checks the version, proves it can start there, and writes the settings into `osa.config.json`. `osa cbm status` re-checks it later.
 It never runs CBM's own installer or touches any other tool's configuration. See `docs/osa/CBM_NOTES.md` section 6 for what it does for search and what is not measured.
+To use the design check, run **`osa formal install`**: it downloads the one pinned tla-ts release from the npm registry (version and SHA-512 are in the code), unpacks it
+into `~/.osa/tla-ts` and runs a self-test. `osa formal status` runs the self-test again, and `osa formal check <dir>` checks a folder of models (for example `formal/` after a build).
 
 ## Context trimming (trim-1, off by default)
 
@@ -209,7 +214,8 @@ Every stage logs a stable event to `.osa/runs/<run-id>/events.jsonl` (`assumptio
 `research_item_done`, `research_validated`, `research_crosscheck`, `academic_query`, `github_lookup`, `trim_applied`,
 `trim_skipped`, `implication_done`, `lateral_arch_done`, `application_check`, `index_updated`, `memory_written`, ...).
 New exit codes: `19` stopped at the confirmation after the spec (risky assumptions, unattended without `--accept-risky`), `20` locked PRD changed, `21` intake failed,
-`22` cancelled at the confirmation, `23` a stage's own contract failed (e.g. zero documentation sources), `24` the application check failed.
+`22` cancelled at the confirmation, `23` a stage's own contract failed (e.g. zero documentation sources), `24` the application check failed,
+`26` the design models did not pass (before approval, after a build phase, or at the end), `27` a build phase changed an approved design rule.
 
 ## The lower-level commands (unchanged)
 
@@ -238,7 +244,7 @@ credential-shaped content (`sk-`, `ghp_`, `xoxb-`) as a warning only. Read a log
 ## Documentation
 
 `docs/osa/` -- `CURRENT_STATE.md` (the code as found), `CONFLICTS.md` (every place the directive and the code
-disagreed, and every judgement call), `ATTRIBUTION.md`, `TRIM1_NOTES.md`, `ANTIGRAVITY.md`, `OPENCODE.md`, `COPILOT.md`, `INDEPENDENCE.md`, `SEMANTIC.md`, `archive/RUN_REPORT.md` (what
+disagreed, and every judgement call), `ATTRIBUTION.md`, `TRIM1_NOTES.md`, `ANTIGRAVITY.md`, `OPENCODE.md`, `COPILOT.md`, `INDEPENDENCE.md`, `SEMANTIC.md`, `FORMAL.md` (the design check), `archive/RUN_REPORT.md` (what
 was done per workstream, what was deferred and why, open risks).
 
 ## Requirements and scripts

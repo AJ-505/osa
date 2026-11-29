@@ -31,6 +31,7 @@ export interface RunSummaryInput {
   readonly warnings: readonly string[];
   /** Application-check lines (WS6), if any. */
   readonly applicationNotes?: readonly string[];
+  readonly designCheck?: readonly string[];
   /** Raw technical problems (paths, error text). Rendered ONLY in a clearly labelled section at the very end. */
   readonly technicalDetail?: readonly string[];
 }
@@ -77,6 +78,7 @@ export function renderRunSummary(i: RunSummaryInput): string {
     }
     L.push("- Every build stage was written by one AI and reviewed by a different one, and every change was recorded in git.");
   }
+  if (i.designCheck !== undefined && i.designCheck.length > 0) L.push("", "## How the design was checked", ...i.designCheck.map((n) => (n.startsWith("- ") ? `  ${n}` : `- ${n}`)));
   if (i.applicationNotes !== undefined && i.applicationNotes.length > 0) L.push("", "## Does it actually work?", ...i.applicationNotes.map((n) => `- ${n}`));
   L.push("", "## What to look at", ...(i.warnings.length === 0 ? ["- Nothing was flagged."] : i.warnings.map((w) => `- ${w}`)));
   if (i.technicalDetail !== undefined && i.technicalDetail.length > 0) {

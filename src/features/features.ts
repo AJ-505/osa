@@ -11,7 +11,7 @@
 import { UsageError } from "../domain/errors.ts";
 import type { OsaConfig } from "../domain/osa-config.ts";
 
-export type FeatureId = "index.engine" | "trim.enabled" | "intake.quoteStatedRules";
+export type FeatureId = "index.engine" | "trim.enabled" | "intake.quoteStatedRules" | "formal.mode";
 
 /** Where the effective value of a switch came from. */
 export type FeatureSource = "flag" | "config" | "default";
@@ -21,6 +21,7 @@ export interface FeatureFlags {
   readonly indexEngine?: "lexical" | "cbm" | "hybrid";
   readonly trim?: boolean;
   readonly quoteStatedRules?: boolean;
+  readonly formal?: "off" | "auto" | "required";
 }
 
 /** Which switches the config FILE sets explicitly (the schema fills defaults, so the parsed value alone cannot tell). */
@@ -28,9 +29,10 @@ export interface ExplicitFeatureKeys {
   readonly indexEngine: boolean;
   readonly trim: boolean;
   readonly quoteStatedRules: boolean;
+  readonly formal: boolean;
 }
 
-export const NO_EXPLICIT_KEYS: ExplicitFeatureKeys = { indexEngine: false, trim: false, quoteStatedRules: false };
+export const NO_EXPLICIT_KEYS: ExplicitFeatureKeys = { indexEngine: false, trim: false, quoteStatedRules: false, formal: false };
 
 /** One switch as `osa features`, `osa doctor` and the `feature_state` event report it. */
 export interface FeatureState {
@@ -54,6 +56,7 @@ export function applyFeatureFlags(config: OsaConfig, flags: FeatureFlags): OsaCo
     index: flags.indexEngine === undefined ? config.index : { ...config.index, engine: flags.indexEngine },
     trim: flags.trim === undefined ? config.trim : { ...config.trim, enabled: flags.trim },
     intake: flags.quoteStatedRules === undefined ? config.intake : { ...config.intake, quoteStatedRules: flags.quoteStatedRules },
+    formal: flags.formal === undefined ? config.formal : { ...config.formal, mode: flags.formal },
   };
 }
 
@@ -102,6 +105,21 @@ export function describeFeatures(config: OsaConfig, explicit: ExplicitFeatureKey
         ? "intake copies the person's stated rules word for word into the criteria"
         : "the criteria are the model's own; most quoted criteria were trivial (Suite 9)",
     },
+    {
+      id: "formal.mode",
+      name: "formal design check (tla-ts)",
+      value: config.formal.mode,
+      enabled: config.formal.mode !== "off",
+      source: src(flags.formal !== undefined, explicit.formal),
+      setting: 'formal.mode: "off" | "auto" | "required"',
+      flags: "--formal | --formal-required | --no-formal",
+      note:
+        config.formal.mode === "required"
+          ? "a TLA+ model of the design is checked before approval and after each build phase; a missing tla-ts stops the run"
+          : config.formal.mode === "auto"
+            ? "a TLA+ model of the design is checked before approval and after each build phase; a missing tla-ts is reported and the check is skipped"
+            : "no model is written and tla-ts is never loaded or run",
+    },
   ];
 }
 
@@ -120,6 +138,9 @@ export function parseFeatureFlag(args: readonly string[], i: number): { readonly
   if (a === "--no-trim") return { patch: { trim: false }, last: i };
   if (a === "--quote-stated-rules") return { patch: { quoteStatedRules: true }, last: i };
   if (a === "--no-quote-stated-rules") return { patch: { quoteStatedRules: false }, last: i };
+  if (a === "--formal") return { patch: { formal: "auto" }, last: i };
+  if (a === "--formal-required") return { patch: { formal: "required" }, last: i };
+  if (a === "--no-formal") return { patch: { formal: "off" }, last: i };
   return null;
 }
 

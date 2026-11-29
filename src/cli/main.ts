@@ -24,6 +24,8 @@ import type { OsaCommandOptions } from "../osa/pipeline.ts";
 import { runIndexCommand, runSearchCommand } from "./index-cmd.ts";
 import { runCbmCommand } from "./cbm-cmd.ts";
 import type { CbmCommandOptions } from "./cbm-cmd.ts";
+import { runFormalCommand } from "./formal-cmd.ts";
+import type { FormalCommandOptions } from "./formal-cmd.ts";
 import type { IndexCommandOptions, SearchCommandOptions } from "./index-cmd.ts";
 import { runMemoryCommand } from "./memory-cmd.ts";
 import type { MemoryCommandOptions } from "./memory-cmd.ts";
@@ -66,10 +68,13 @@ Global memory (one store at ~/.osa/memory.db, shared across projects; override w
 Optional plug-ins (each has one switch; OFF means none of its code runs):
   osa cbm install [--dir <path>] [--harden] [--write-config]   Download, verify and test the pinned codebase-memory-mcp (opt-in code search);
   osa cbm status [--repo-dir <path>] [--json]        check it is installed, the right version, and can start
-  osa features [--repo-dir <path>] [--json] List the switches -- CBM code index, trim-1, quoted stated rules --
+  osa formal install [--dir <path>] [--force] [--write-config]   Download, verify and self-test the pinned tla-ts (opt-in design check)
+  osa formal status [--repo-dir <path>] [--json]     check it is installed and passes its self-test
+  osa formal check <dir> [--repo-dir <path>] [--json]   check the models listed in <dir>/formal.json
+  osa features [--repo-dir <path>] [--json] List the switches -- CBM code index, trim-1, quoted stated rules, formal check --
                                             with their state and where each was set (flag, config or default).
   Flags for one command (they win over osa.config.json): --index-engine lexical|cbm|hybrid, --trim / --no-trim,
-  --quote-stated-rules / --no-quote-stated-rules. Accepted by: osa "<prompt>", search, doctor, features.
+  --quote-stated-rules / --no-quote-stated-rules, --formal / --formal-required / --no-formal. Accepted by: osa "<prompt>", search, doctor, features.
 
 Commands:
   osa --version | -v                        Print the version and exit.
@@ -133,6 +138,7 @@ type Command =
   | ({ readonly kind: "memory" } & MemoryCommandOptions)
   | { readonly kind: "features"; readonly repoDir: string; readonly json: boolean; readonly features: FeatureFlags }
   | ({ readonly kind: "cbm" } & CbmCommandOptions)
+  | ({ readonly kind: "formal" } & FormalCommandOptions)
   | { readonly kind: "setup"; readonly json: boolean }
   | { readonly kind: "mcp-config" };
 
@@ -562,6 +568,38 @@ function parseSearchArgs(rest: readonly string[]): Command {
   return { kind: "search", repoDir: resolve(repoDir), query, k, json, refresh, ...(Object.keys(features).length > 0 ? { features } : {}) };
 }
 
+function parseFormalArgs(rest: readonly string[]): Command {
+  const action = rest[0];
+  const usage = "Usage: osa formal install [--dir <path>] [--force] [--write-config] [--repo-dir <path>] [--json]  |  osa formal status [--repo-dir <path>] [--json]  |  osa formal check <dir> [--repo-dir <path>] [--json]";
+  if (action !== "install" && action !== "status" && action !== "check") throw new UsageError(usage, { action: action ?? null });
+  let repoDir = process.cwd();
+  let dir: string | null = null;
+  let modelDir: string | null = null;
+  let force = false;
+  let writeConfig = false;
+  let json = false;
+  for (let i = 1; i < rest.length; i++) {
+    const arg = rest[i] as string;
+    const value = (flag: string): string => {
+      const v = rest[i + 1];
+      if (v === undefined) throw new UsageError(`formal ${flag} requires a path argument.`, { flag });
+      i += 1;
+      return v;
+    };
+    if (arg === "--json") json = true;
+    else if (arg === "--repo-dir") repoDir = value(arg);
+    else if (action === "install" && arg === "--dir") dir = value(arg);
+    else if (action === "install" && arg === "--force") force = true;
+    else if (action === "install" && arg === "--write-config") writeConfig = true;
+    else if (action === "check" && modelDir === null && !arg.startsWith("--")) modelDir = arg;
+    else throw new UsageError(`Unknown flag for formal ${action}: ${arg}`, { flag: arg });
+  }
+  if (action === "install") return { kind: "formal", action, dir, force, writeConfig, repoDir: resolve(repoDir), json };
+  if (action === "status") return { kind: "formal", action, repoDir: resolve(repoDir), json };
+  if (modelDir === null) throw new UsageError(usage, { action });
+  return { kind: "formal", action, modelDir: resolve(modelDir), repoDir: resolve(repoDir), json };
+}
+
 /** Parses `cbm install [--dir <path>] [--force] [--write-config] [--repo-dir <path>] [--json]` and `cbm status [--repo-dir <path>] [--json]`. */
 function parseCbmArgs(rest: readonly string[]): Command {
   const action = rest[0];
@@ -664,6 +702,9 @@ export function parseArgs(argv: readonly string[]): Command {
   }
   if (first === "cbm") {
     return parseCbmArgs(args.slice(1));
+  }
+  if (first === "formal") {
+    return parseFormalArgs(args.slice(1));
   }
 
   return parsePromptArgs(args, process.cwd());
@@ -893,6 +934,11 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       case "cbm": {
         const r = await runCbmCommand(command);
+        await writeFlushed(process.stdout, r.text);
+        return r.exitCode;
+      }
+      case "formal": {
+        const r = await runFormalCommand(command);
         await writeFlushed(process.stdout, r.text);
         return r.exitCode;
       }

@@ -15,6 +15,7 @@ function sampleResumeState(runId: string): ResumeState {
     research: { skipped: true, items: 0, docSources: 0, papers: 0, repos: 0, crossChecked: false, degradedCheck: false, flaggedClaims: [], failedItems: [] },
     architecture: null,
     implications: null,
+    formal: null,
     tldr: ["ok"],
     created_at: "2026-01-01T00:00:00Z",
   };

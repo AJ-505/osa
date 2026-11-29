@@ -6,10 +6,7 @@
 // A download whose hash is not the pinned one is discarded before anything is written to disk or run. Only github.com and GitHub's release-asset hosts are
 // contacted, over https, and a redirect to any other host is refused.
 
-import { createHash } from "node:crypto";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import type { FetchFn } from "./http.ts";
+import { type DownloadDeps, PinnedDownloadError, downloadPinned, isAllowedUrl } from "./pinned-download.ts";
 
 export const CBM_VERSION = "0.12.1";
 
@@ -43,53 +40,15 @@ export function cbmAssetUrl(asset: CbmAsset): string {
 
 /** The only hosts a download (or a redirect hop) may touch. */
 export const CBM_DOWNLOAD_HOSTS: readonly string[] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
-const MAX_REDIRECTS = 4;
 /** Hard ceiling on bytes read, whatever the headers say: the pinned archives are about 50 MB. */
 const MAX_BYTES = 120_000_000;
 
-/** A modelled failure of the download. */
-export class CbmDownloadError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CbmDownloadError";
-  }
-}
+export { PinnedDownloadError as CbmDownloadError };
+export type { DownloadDeps };
 
 /** True iff `url` is https on an allowed host with no credentials and the default port. Pure. */
 export function isAllowedDownloadUrl(url: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return false;
-  }
-  return u.protocol === "https:" && u.username === "" && u.password === "" && u.port === "" && CBM_DOWNLOAD_HOSTS.includes(u.hostname.toLowerCase());
-}
-
-async function readCapped(res: Response, cap: number): Promise<Buffer> {
-  const declared = Number(res.headers.get("content-length") ?? "0");
-  if (declared > cap) throw new CbmDownloadError(`The download announces ${String(declared)} bytes, more than the ${String(cap)} allowed.`);
-  if (res.body === null) throw new CbmDownloadError("The download has no body.");
-  const chunks: Buffer[] = [];
-  let total = 0;
-  const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > cap) {
-      await reader.cancel();
-      throw new CbmDownloadError(`The download is larger than the ${String(cap)} bytes allowed.`);
-    }
-    chunks.push(Buffer.from(value));
-  }
-  return Buffer.concat(chunks);
-}
-
-export interface DownloadDeps {
-  readonly fetchFn?: FetchFn;
-  /** Test seam: lowers the size ceiling. */
-  readonly maxBytes?: number;
+  return isAllowedUrl(url, CBM_DOWNLOAD_HOSTS);
 }
 
 /**
@@ -97,39 +56,7 @@ export interface DownloadDeps {
  * Returns the verified size.
  */
 export async function downloadVerified(asset: CbmAsset, destFile: string, deps: DownloadDeps = {}): Promise<{ readonly bytes: number; readonly sha256: string }> {
-  const fetchFn: FetchFn = deps.fetchFn ?? ((u, i) => globalThis.fetch(u, i));
-  let url = cbmAssetUrl(asset);
-  let res: Response | null = null;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!isAllowedDownloadUrl(url)) throw new CbmDownloadError(`Refusing to contact ${new URL(url).hostname}: only GitHub's release hosts are allowed, over https.`);
-    try {
-      res = await fetchFn(url, { redirect: "manual", headers: { accept: "application/octet-stream" } });
-    } catch (err) {
-      throw new CbmDownloadError(`The download could not be started (${err instanceof Error ? err.message : "request failed"}).`);
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const next = res.headers.get("location");
-      if (next === null) throw new CbmDownloadError("The server redirected without saying where.");
-      url = new URL(next, url).href;
-      continue;
-    }
-    break;
-  }
-  if (res === null || (res.status >= 300 && res.status < 400)) throw new CbmDownloadError("Too many redirects.");
-  if (res.status !== 200) throw new CbmDownloadError(`The server answered ${String(res.status)}.`);
-  const body = await readCapped(res, deps.maxBytes ?? MAX_BYTES);
-  const sha256 = createHash("sha256").update(body).digest("hex");
-  if (sha256 !== asset.sha256) {
-    throw new CbmDownloadError(`The downloaded file does not match the pinned checksum (got ${sha256.slice(0, 16)}..., expected ${asset.sha256.slice(0, 16)}...). It was discarded and nothing was installed.`);
-  }
-  await mkdir(dirname(destFile), { recursive: true });
-  const tmp = `${destFile}.${String(process.pid)}.part`;
-  await writeFile(tmp, body);
-  try {
-    await rename(tmp, destFile);
-  } catch (err) {
-    await rm(tmp, { force: true });
-    throw err;
-  }
-  return { bytes: body.length, sha256 };
+  const file = { url: cbmAssetUrl(asset), hosts: CBM_DOWNLOAD_HOSTS, hostLabel: "GitHub's release hosts", digest: { algorithm: "sha256", encoding: "hex", value: asset.sha256 }, maxBytes: MAX_BYTES, accept: "application/octet-stream" } as const;
+  const got = await downloadPinned(file, destFile, deps);
+  return { bytes: got.bytes, sha256: got.digest };
 }

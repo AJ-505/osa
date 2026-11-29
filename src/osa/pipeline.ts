@@ -75,6 +75,9 @@ import type { Seat } from "../domain/independence.ts";
 import { runPreflight } from "../verify/preflight.ts";
 import type { PreflightSummary } from "../verify/preflight.ts";
 import { isReusableSpec, markProgress } from "./progress.ts";
+import { type FormalFinal, type FormalSummary, designCheckSummary, designCheckTldr } from "../domain/formal-summary.ts";
+import type { BuildCheck } from "../formal/build-check.ts";
+import type { Checker } from "../formal/checker.ts";
 
 /** Flags of `osa "<prompt>"`. */
 export interface OsaCommandOptions {
@@ -163,6 +166,7 @@ export interface OsaDeps {
   readonly openCbm?: () => Promise<CodeSearchEngine>;
   /** Test seam: the process runner trim-1 is probed and run with (only ever called when `trim.enabled` is true). */
   readonly trimSpawn?: typeof runProcess;
+  readonly formalChecker?: Checker;
 }
 
 /** Shown to the person when the locked PRD changed mid-build; the raw message (path, hashes) goes under "For engineers" via the run's problems. */
@@ -207,6 +211,7 @@ export interface OsaRunReport {
     readonly implications: { readonly acceptanceAdded: number; readonly outOfScopeAdded: number } | null;
     readonly application: { readonly passed: boolean; readonly met: number; readonly unmet: number; readonly could_not_run: string | null } | null;
   } | null;
+  readonly formal?: { readonly design: FormalSummary | null; readonly final: FormalFinal | null };
   /** Who wrote and who reviewed, and how independent the review was (the person can act on a weak one). */
   readonly review?: { readonly author: string; readonly reviewer: string; readonly level: string; readonly text: string };
   /** Repo-relative path of the plain-language run summary, or `null`. */
@@ -500,7 +505,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     warnings,
     problems,
   });
-  let carried: Pick<ResumeState, "spec" | "research" | "architecture" | "implications" | "tldr">;
+  let carried: Pick<ResumeState, "spec" | "research" | "architecture" | "implications" | "formal" | "tldr">;
   let specGateRecord: SpecGateRecord;
   const reusable = opts.fromSpec === true ? null : await isReusableSpec(opts.repoDir, runId, outcome.record.sha256);
   if (opts.fromSpec === true || reusable?.reusable === true) {
@@ -514,7 +519,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     } catch (err) {
       return stoppedAtSpec([err instanceof Error ? err.message : String(err)]);
     }
-    carried = { spec: saved.spec, research: saved.research, architecture: saved.architecture, implications: saved.implications, tldr: saved.tldr };
+    carried = { spec: saved.spec, research: saved.research, architecture: saved.architecture, implications: saved.implications, formal: saved.formal, tldr: saved.tldr };
     track.stage = "spec";
     warnings.push("This run was carried on from its saved spec: intake, research and spec were not repeated.");
     await events.emit("run_resumed", { spec_gate_sha256: specGateRecord.spec_gate_sha256 });
@@ -615,6 +620,31 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
       }
     }
 
+    let formal: FormalSummary | null = null;
+    if (config.formal.mode !== "off") {
+      const { runDesignCheck } = await import("../formal/design-check.ts");
+      const checked = await runDesignCheck({
+        repoDir: opts.repoDir,
+        formalDirAbs: repoRelToAbs(opts.repoDir, `${specDirRel(runId)}/formal`),
+        formalDirRel: `${specDirRel(runId)}/formal`,
+        prdMarkdown,
+        contextMarkdown: await readFile(contextAbs, "utf8"),
+        specMarkdown: await readFile(specAbs, "utf8"),
+        formal: config.formal,
+        seats: [
+          { provider: config.providers.pair[0], model: modelFor(config, config.providers.pair[0], 0) },
+          { provider: config.providers.pair[1], model: modelFor(config, config.providers.pair[1], 1) },
+        ],
+        textCall,
+        events,
+        timeoutMs: agentTimeout,
+        ...(deps.formalChecker !== undefined ? { checker: deps.formalChecker } : {}),
+      });
+      await writeFile(specAbs, checked.specMarkdown, "utf8");
+      formal = checked.summary;
+      warnings.push(...checked.summary.warnings);
+    }
+
     await commitPaths(opts.repoDir, `chore: spec for OSA run ${runId}`, [specDirRel(runId)]);
     await assertPrdUnchanged(opts.repoDir, runId, "after spec", events, pinned);
     try { await markProgress(opts.repoDir, runId, "spec", new Date().toISOString()); await events.emit("progress_marked", { stage: "spec" }); } catch (err) { warnings.push(`Could not persist spec progress: ${err instanceof Error ? err.message : String(err)}`); }
@@ -647,6 +677,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
       researchSkipped: research.skipped,
       flaggedClaims: (research.crosscheck?.flagged ?? []).map((c) => c.claim),
       reviewText,
+      ...(formal !== null ? { designCheck: designCheckTldr(formal) } : {}),
     });
 
     if ("stop" in tldrResult) {
@@ -688,6 +719,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
       },
       architecture,
       implications,
+      formal,
       tldr: [...tldrLines],
     };
     // Saved now, at the gate, so a server restart while the person decides does not cost the research and spec (see resume-state.ts).
@@ -890,11 +922,17 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     }
   };
   // A build carried on after an interruption keeps the context the finished phases already handed on; only a new build starts it.
+  let formalCheck: BuildCheck | null = null;
+  if (carried.formal?.status === "passed") {
+    const { createBuildCheck } = await import("../formal/build-check.ts");
+    formalCheck = await createBuildCheck({ repoDir: opts.repoDir, approvedDirAbs: repoRelToAbs(opts.repoDir, `${specDirRel(runId)}/formal`), formal: config.formal, events, ...(deps.formalChecker !== undefined ? { checker: deps.formalChecker } : {}) });
+  }
   const buildResume = opts.resumeBuild === true ? await planBuildResume({ repoDir: opts.repoDir, runId, specPath: carried.spec.specPath, totalPhases: carried.spec.totalPhases }) : null;
   if (buildResume === null) {
     try {
       const firstQuery = `${outcome.prd.tldr.join(" ")} ${await readFile(specAbs, "utf8")}`;
-      await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)) + assumptionCorrectionBlock(opts.assumptionCorrections), "utf8");
+      if (formalCheck !== null) await formalCheck.install(runId);
+      await writeFile(repoRelToAbs(opts.repoDir, ctxRel), initialExecutorContext(await indexContextFor(firstQuery)) + assumptionCorrectionBlock(opts.assumptionCorrections) + (formalCheck?.contextNote ?? ""), "utf8");
       await commitPaths(opts.repoDir, `chore: initial phase context for OSA run ${runId}`, [step14DirRel(runId)]);
     } catch (err) {
       await searcher.close();
@@ -987,6 +1025,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     beforePhase: async (ctx) => {
       acct.setPhase(ctx.phase);
       await assertPrdUnchanged(opts.repoDir, runId, `before phase ${String(ctx.phase)}`, events, pinned);
+      await formalCheck?.beforePhase();
     },
     afterPhase: async (ctx, result) => {
       // A tampered PRD is a hard failure -- but step 14 still reports the phase first, so the person is told.
@@ -1026,6 +1065,7 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
       await acct.emit(events, ctx.phase);
       acct.setPhase(null);
       if (violation !== null) throw violation;
+      if (formalCheck !== null) warnings.push(...(await formalCheck.afterPhase(ctx.phase)).warnings);
     },
   };
 
@@ -1069,6 +1109,10 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     warnings.push("The application check is switched off (agents.application is false): nobody ran the finished project against the acceptance criteria.");
   }
   const applicationFailed = application !== null && !application.passed;
+  const formalFinal = formalCheck !== null && driven.ok && driven.pausedAfterPhase === null ? await formalCheck.final() : null;
+  const formalFailed = formalFinal !== null && !formalFinal.passed;
+  const verifyFailed = applicationFailed || formalFailed;
+  const verifyStop = applicationFailed ? "The finished project did not pass the final check against the requirements." : "The design models in formal/ no longer hold their rules after the build.";
 
   // The spec's decisions are engineering text: rewrite the ones that matter to the person in plain words, and keep the raw
   // list for the summary's "For engineers" section only.
@@ -1089,8 +1133,8 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
   const tb = acct.breakdown(null);
   const summaryPath = await writeRunSummary(opts.repoDir, runId, {
     prd: outcome.prd,
-    outcome: driven.ok && driven.pausedAfterPhase === null && !applicationFailed ? "finished" : "stopped",
-    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check against the requirements." : null,
+    outcome: driven.ok && driven.pausedAfterPhase === null && !verifyFailed ? "finished" : "stopped",
+    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : verifyFailed ? verifyStop : null,
     stages: stageNotes,
     lockedRiskyAssumptions: outcome.prd.assumptions.filter((a) => a.risk === "risky").map((a) => a.text),
     ...(opts.acceptRisky === true ? { lockedDefaultedAssumptions: outcome.prd.assumptions.filter((a) => a.risk === "defaulted").map((a) => a.text) } : {}),
@@ -1099,24 +1143,25 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
     warnings,
     technicalDetail: [...driven.problems, ...rawDecisions.map((d) => `decision: ${d}`), `tokens (estimated): ${String(tb.total)} total -- ${TOKEN_CATEGORIES.map((c) => `${c} ${String(Math.round(tb.shares[c] * 100))}%`).join(", ")}`],
     ...(application !== null ? { applicationNotes: applicationNotes(application) } : {}),
+    designCheck: designCheckSummary(carried.formal, formalFinal),
   });
   await commitPaths(opts.repoDir, `chore: run summary for OSA run ${runId}`, [summaryPath]);
   await assertPrdUnchanged(opts.repoDir, runId, "end of run", events, pinned);
 
   // A deliberate pause is not an outcome: recording it as "stopped" would put a planned stop into the project and global memory as a failure.
   if (driven.pausedAfterPhase === null) await recordMemory({
-    outcome: driven.ok && !applicationFailed ? "finished" : "stopped",
-    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : applicationFailed ? "The finished project did not pass the final check." : null,
+    outcome: driven.ok && !verifyFailed ? "finished" : "stopped",
+    stoppedBecause: driven.pausedAfterPhase !== null ? `The build paused after phase ${String(driven.pausedAfterPhase)}.` : !driven.ok ? plainStop(driven.problems, driven.exitCode) : verifyFailed ? verifyStop : null,
     application,
   });
 
-  const exitCode = !driven.ok ? driven.exitCode : applicationFailed ? ExitCode.APPLICATION_CHECK_FAILED : ExitCode.OK;
+  const exitCode = !driven.ok ? driven.exitCode : applicationFailed ? ExitCode.APPLICATION_CHECK_FAILED : formalFailed ? ExitCode.FORMAL_CHECK_FAILED : ExitCode.OK;
   return {
     ...base,
     generated_at: new Date().toISOString(),
-    ok: driven.ok && driven.pausedAfterPhase === null && !applicationFailed,
+    ok: driven.ok && driven.pausedAfterPhase === null && !verifyFailed,
     exit_code: exitCode,
-    stage: !driven.ok || driven.pausedAfterPhase !== null ? "build" : applicationFailed ? "verify" : "done",
+    stage: !driven.ok || driven.pausedAfterPhase !== null ? "build" : verifyFailed ? "verify" : "done",
     spec_gate: { spec_gate_sha256: specGateRecord.spec_gate_sha256, prd_sha256: specGateRecord.prd_sha256 },
     acceptedAssumptions: opts.acceptedAssumptions ?? [],
     assumptionCorrections: opts.assumptionCorrections ?? [],
@@ -1131,9 +1176,10 @@ async function runOsaCommandInner(opts: OsaCommandOptions, deps: OsaDeps, track:
           ? null
           : { passed: application.passed, met: application.results.filter((r) => r.status === "met").length, unmet: application.unmet.length, could_not_run: application.couldNotRun },
     },
+    formal: { design: carried.formal, final: formalFinal },
     summary_path: summaryPath,
     warnings,
-    problems: !driven.ok ? driven.problems : applicationFailed ? applicationNotes(application as ApplicationVerdict) : [],
+    problems: !driven.ok ? driven.problems : [...(applicationFailed ? applicationNotes(application as ApplicationVerdict) : []), ...(formalFailed ? (formalFinal as FormalFinal).problems : [])],
   };
 }
 
@@ -1216,6 +1262,13 @@ export function renderOsaRunReport(report: OsaRunReport): string {
     const a = report.agents.application;
     lines.push(a.could_not_run !== null ? `Final check: COULD NOT RUN (${a.could_not_run})` : a.passed ? `Final check: passed (${String(a.met)} requirement(s) seen working)` : `Final check: FAILED (${String(a.unmet)} requirement(s) not met)`);
   }
+  const design = report.formal?.design ?? null;
+  if (design !== null) {
+    const rules = design.models.reduce((n, m) => n + m.rules.length, 0);
+    lines.push(design.status === "passed" ? `Design check: ${String(rules)} rule(s) held in every order of events (${design.models.map((m) => m.bounds).join("; ")})` : `Design check: ${design.status} (${design.reason})`);
+  }
+  const final = report.formal?.final ?? null;
+  if (final !== null) lines.push(final.passed ? "Design models after the build: still hold every rule" : "Design models after the build: FAILED");
   if (report.summary_path !== null) lines.push(`Summary for you: ${report.summary_path}`);
   if (report.warnings.length > 0) lines.push("", "Warnings:", ...report.warnings.map((w) => `  - ${w}`));
   if (report.problems.length > 0) lines.push("", "Problems:", ...report.problems.map((p) => `  - ${p}`));

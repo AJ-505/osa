@@ -24,6 +24,7 @@ import { acquireRunLock, releaseRunLock } from "../util/lock.ts";
 import { loadOsaConfig } from "../util/config-file.ts";
 import { applyFeatureFlags, describeFeatures } from "../features/features.ts";
 import type { FeatureFlags } from "../features/features.ts";
+import { TLA_TS_VERSION, resolveTlaTsDir, tlaTsEntryPath } from "../research/net/tla-download.ts";
 
 const ToolCheckSchema = z.strictObject({
   found: z.boolean(),
@@ -47,7 +48,7 @@ const PreflightReportSchema = z.strictObject({
 });
 
 const FeatureStateSchema = z.strictObject({
-  id: z.enum(["index.engine", "trim.enabled", "intake.quoteStatedRules"]),
+  id: z.enum(["index.engine", "trim.enabled", "intake.quoteStatedRules", "formal.mode"]),
   name: z.string(),
   value: z.string(),
   enabled: z.boolean(),
@@ -127,6 +128,9 @@ export async function featureReport(repoRoot: string, flags: FeatureFlags): Prom
     }
     if (config.trim.enabled && config.trim.engine === "trim1" && config.trim.binaryPath !== "" && !existsSync(config.trim.binaryPath)) {
       warnings.push(`trim.enabled is true but the trim-1 binary is not at trim.binaryPath (${config.trim.binaryPath}); handoffs use the no-op trimmer`);
+    }
+    if (config.formal.mode !== "off" && !existsSync(tlaTsEntryPath(resolveTlaTsDir(config.formal.tlaTsDir)))) {
+      warnings.push(`formal.mode is "${config.formal.mode}" but tla-ts ${TLA_TS_VERSION} is not installed in ${resolveTlaTsDir(config.formal.tlaTsDir)}; run \`osa formal install\`${config.formal.mode === "required" ? " (a run stops at the design check without it)" : " (the design check is skipped without it)"}`);
     }
     return { features: describeFeatures(config, loaded.explicit, flags), warnings };
   } catch (err) {
